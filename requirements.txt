@@ -1,0 +1,7 @@
+PySide6
+adb-shell
+pandas
+reportlab
+openpyxl
+Pillow
+sqlite-utils
