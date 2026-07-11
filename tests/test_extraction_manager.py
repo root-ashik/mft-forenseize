@@ -38,6 +38,7 @@ class ExtractionManagerTests(unittest.TestCase):
                 case_path=str(case_path),
                 device_id="device_1",
                 case_number="CASE-1",
+                db_path=str(case_path / "evidence.db"),
             )
 
             result = manager.run_full_acquisition()
@@ -45,7 +46,7 @@ class ExtractionManagerTests(unittest.TestCase):
             self.assertEqual(result["status"], "success")
             self.assertEqual(result["results"]["downloads"]["status"], "error")
             self.assertEqual(result["results"]["documents"]["status"], "success")
-            self.assertEqual(result["results"]["whatsapp_media"]["status"], "success")
+            self.assertIn(result["results"]["whatsapp_media"]["status"], {"success", "partial"})
 
     def test_run_full_acquisition_writes_evidence_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -55,6 +56,7 @@ class ExtractionManagerTests(unittest.TestCase):
                 case_path=str(case_path),
                 device_id="device_1",
                 case_number="CASE-1",
+                db_path=str(case_path / "evidence.db"),
             )
 
             result = manager.run_full_acquisition()

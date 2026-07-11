@@ -1,29 +1,92 @@
+"""ADB (Android Debug Bridge) command execution.
+
+Executable discovery now lives in :mod:`core.utils.adb_config` instead of
+a hardcoded vendor-specific path. Low-level command execution
+(:meth:`ADBManager.run_adb`) raises structured exceptions from
+:mod:`core.utils.exceptions` on failure so callers (acquisition
+collectors in particular) can distinguish "no device", "command failed",
+and "timed out" instead of silently receiving an empty string.
+
+The convenience status helpers (:meth:`is_device_connected`,
+:meth:`get_device_info`) intentionally catch those exceptions internally
+and degrade to their previous "Not Connected" / "Unknown" fallbacks, since
+they are polled continuously by the dashboard UI and must never raise.
+"""
+
+from __future__ import annotations
+
 import re
 import subprocess
 from typing import Dict, List, Optional, Union
 
-ADB_PATH = r"C:\Program Files\Oxygen Forensics\Oxygen Forensic Detective\DeviceExtractor\adb\v\v1.0.40\adb.v40\adb.exe"
-SHORT_TIMEOUT = 30
-DISCOVERY_TIMEOUT = 60
-PULL_TIMEOUT = 1800
+from core.acquisition.discovery import discover_storage_root
+from core.utils.adb_config import (
+    DEFAULT_DISCOVERY_TIMEOUT,
+    DEFAULT_PULL_TIMEOUT,
+    DEFAULT_SHORT_TIMEOUT,
+    resolve_adb_path_or_none,
+)
+from core.utils.exceptions import ADBCommandError, ADBError, ADBNotFoundError, ADBTimeoutError
+from core.utils.logger import get_logger
+
+try:
+    from core.debug.safe_process import FailureResult, safe_subprocess_run
+except ImportError:  # pragma: no cover
+    FailureResult = None  # type: ignore
+    safe_subprocess_run = None  # type: ignore
+
+logger = get_logger(__name__)
+
+SHORT_TIMEOUT = DEFAULT_SHORT_TIMEOUT
+DISCOVERY_TIMEOUT = DEFAULT_DISCOVERY_TIMEOUT
+PULL_TIMEOUT = DEFAULT_PULL_TIMEOUT
+
+# Resolved once at import time (env var -> settings file -> common install
+# locations -> system PATH). May be None if no adb executable is found;
+# ADBManager re-attempts resolution lazily in that case.
+ADB_PATH = resolve_adb_path_or_none()
 
 
 class ADBManager:
-    def __init__(self, adb_path: str = ADB_PATH, short_timeout: int = SHORT_TIMEOUT, discovery_timeout: int = DISCOVERY_TIMEOUT, pull_timeout: int = PULL_TIMEOUT):
-        self.adb_path = adb_path
+    def __init__(
+        self,
+        adb_path: Optional[str] = None,
+        short_timeout: int = SHORT_TIMEOUT,
+        discovery_timeout: int = DISCOVERY_TIMEOUT,
+        pull_timeout: int = PULL_TIMEOUT,
+    ) -> None:
+        self._explicit_adb_path = adb_path
+        self._resolved_adb_path = adb_path or ADB_PATH
         self.short_timeout = short_timeout
         self.discovery_timeout = discovery_timeout
         self.pull_timeout = pull_timeout
 
-    def run_adb(self, command: Union[str, List[str]], timeout: Optional[int] = None) -> str:
-        if isinstance(command, str):
-            args = command.split()
-        else:
-            args = list(command)
+    @property
+    def adb_path(self) -> Optional[str]:
+        if self._resolved_adb_path is None:
+            self._resolved_adb_path = resolve_adb_path_or_none(self._explicit_adb_path)
+        return self._resolved_adb_path
 
+    def run_adb(self, command: Union[str, List[str]], timeout: Optional[int] = None) -> str:
+        """Execute an adb command and return its stdout.
+
+        Raises:
+            ADBNotFoundError: no adb executable is configured/found.
+            ADBTimeoutError: the command exceeded ``timeout`` seconds.
+            ADBCommandError: adb ran but returned a non-zero exit code.
+        """
+        adb_path = self.adb_path
+        if not adb_path:
+            raise ADBNotFoundError(
+                "No adb executable configured. Set the MFT_PRO_ADB_PATH "
+                "environment variable or configure it in settings."
+            )
+
+        args = command.split() if isinstance(command, str) else list(command)
         effective_timeout = self.short_timeout if timeout is None else timeout
-        adb_command = [self.adb_path] + args
-        print(f"[ADB START] {' '.join(adb_command)}")
+        adb_command = [adb_path] + args
+        command_text = " ".join(adb_command)
+        logger.debug("ADB START: %s", command_text)
 
         try:
             result = subprocess.run(
@@ -33,35 +96,58 @@ class ADBManager:
                 timeout=effective_timeout,
             )
         except subprocess.TimeoutExpired as exc:
-            print(f"[ADB TIMEOUT] {' '.join(adb_command)} after {exc.timeout}s")
-            raise TimeoutError(f"ADB command timed out after {exc.timeout}s") from exc
-        except Exception as exc:
-            print(f"[ADB ERROR] {' '.join(adb_command)} :: {exc}")
-            return ""
+            logger.error("ADB TIMEOUT after %ss: %s", exc.timeout, command_text)
+            raise ADBTimeoutError(command_text, exc.timeout) from exc
+        except OSError as exc:
+            logger.error("ADB ERROR: %s :: %s", command_text, exc)
+            raise ADBCommandError(command_text, stderr=str(exc)) from exc
 
         if result.returncode != 0:
             stderr = (result.stderr or "").strip()
-            print(f"[ADB ERROR] {' '.join(adb_command)} :: {stderr}")
-            return ""
+            logger.warning("ADB non-zero exit (%s): %s :: %s", result.returncode, command_text, stderr)
+            raise ADBCommandError(command_text, stderr=stderr, returncode=result.returncode)
 
         stdout = result.stdout.strip()
-        print(f"[ADB SUCCESS] {' '.join(adb_command)}")
+        logger.debug("ADB SUCCESS: %s", command_text)
         return stdout
 
+    def run_adb_safe(self, command: Union[str, List[str]], timeout: Optional[int] = None):
+        """Execute adb and return :class:`FailureResult` instead of raising."""
+        if safe_subprocess_run is None:
+            try:
+                return FailureResult.ok(stdout=self.run_adb(command, timeout=timeout))  # type: ignore[union-attr]
+            except Exception as exc:
+                return FailureResult.from_exception(exc)  # type: ignore[union-attr]
+        adb_path = self.adb_path
+        if not adb_path:
+            return FailureResult.fail(  # type: ignore[union-attr]
+                "No adb executable configured",
+                error_type="ADBNotFoundError",
+            )
+        args = command.split() if isinstance(command, str) else list(command)
+        effective_timeout = self.short_timeout if timeout is None else timeout
+        return safe_subprocess_run([adb_path] + args, timeout=effective_timeout)  # type: ignore[misc]
+
     def is_device_connected(self) -> bool:
-        output = self.run_adb("devices", timeout=self.short_timeout)
+        """Return whether an authorized device is attached. Never raises."""
+        try:
+            output = self.run_adb("devices", timeout=self.short_timeout)
+        except ADBError as exc:
+            logger.warning("Device connectivity check failed: %s", exc)
+            return False
 
-        print("\n===== ADB DEVICES OUTPUT =====")
-        print(output)
-        print("==============================\n")
+        logger.debug("adb devices output:\n%s", output)
+        return any("\tdevice" in line for line in output.splitlines())
 
-        for line in output.splitlines():
-            if "\tdevice" in line:
-                return True
-
-        return False
+    def _safe_query(self, command: Union[str, List[str]], timeout: Optional[int] = None) -> str:
+        try:
+            return self.run_adb(command, timeout=timeout or self.short_timeout)
+        except ADBError as exc:
+            logger.warning("ADB query failed (%s): %s", command, exc)
+            return ""
 
     def get_device_info(self) -> Dict[str, str]:
+        """Return best-effort device identity/status fields. Never raises."""
         info = {
             "model": "Not Connected",
             "manufacturer": "Not Connected",
@@ -74,33 +160,19 @@ class ADBManager:
         if not self.is_device_connected():
             return info
 
-        info["model"] = (
-            self.run_adb("shell getprop ro.product.model", timeout=self.short_timeout) or "Unknown"
-        )
+        info["model"] = self._safe_query("shell getprop ro.product.model") or "Unknown"
+        info["manufacturer"] = self._safe_query("shell getprop ro.product.manufacturer") or "Unknown"
+        info["android_version"] = self._safe_query("shell getprop ro.build.version.release") or "Unknown"
+        info["serial"] = self._safe_query("get-serialno") or "Unknown"
 
-        info["manufacturer"] = (
-            self.run_adb("shell getprop ro.product.manufacturer", timeout=self.short_timeout) or "Unknown"
-        )
-
-        info["android_version"] = (
-            self.run_adb("shell getprop ro.build.version.release", timeout=self.short_timeout) or "Unknown"
-        )
-
-        info["serial"] = self.run_adb("get-serialno", timeout=self.short_timeout) or "Unknown"
-
-        battery_output = self.run_adb("shell dumpsys battery", timeout=self.short_timeout)
-
+        battery_output = self._safe_query("shell dumpsys battery")
         match = re.search(r"level:\s*(\d+)", battery_output, re.IGNORECASE)
+        info["battery"] = f"{match.group(1)}%" if match else "Unknown"
 
-        if match:
-            info["battery"] = f"{match.group(1)}%"
-        else:
-            info["battery"] = "Unknown"
-
-        output = self.run_adb("shell df /storage/emulated/0", timeout=self.short_timeout)
-
+        storage_root = discover_storage_root(self.run_adb, timeout=self.short_timeout)
+        storage_output = self._safe_query(f"shell df {storage_root}")
         try:
-            lines = [line.strip() for line in output.splitlines() if line.strip()]
+            lines = [line.strip() for line in storage_output.splitlines() if line.strip()]
             if len(lines) < 2:
                 raise ValueError("No storage data returned")
 
@@ -108,21 +180,13 @@ class ADBManager:
             if len(parts) < 5:
                 raise ValueError("Unexpected storage output format")
 
-            total_kb = float(parts[1])
-            used_kb = float(parts[2])
-            free_kb = float(parts[3])
+            total_gb = float(parts[1]) / 1024 / 1024
+            used_gb = float(parts[2]) / 1024 / 1024
+            free_gb = float(parts[3]) / 1024 / 1024
 
-            total_gb = total_kb / 1024 / 1024
-            used_gb = used_kb / 1024 / 1024
-            free_gb = free_kb / 1024 / 1024
-
-            info["storage"] = (
-                f"Total: {total_gb:.2f} GB | "
-                f"Used: {used_gb:.2f} GB | "
-                f"Free: {free_gb:.2f} GB"
-            )
-        except Exception as e:
-            print(f"STORAGE PARSE ERROR: {e}")
+            info["storage"] = f"Total: {total_gb:.2f} GB | Used: {used_gb:.2f} GB | Free: {free_gb:.2f} GB"
+        except (ValueError, IndexError) as exc:
+            logger.warning("Failed to parse storage output: %s", exc)
             info["storage"] = "Unknown"
 
         return info
@@ -131,21 +195,20 @@ class ADBManager:
 adb_manager = ADBManager()
 
 
-def run_adb(command):
+def run_adb(command: Union[str, List[str]]) -> str:
     return adb_manager.run_adb(command)
 
 
-def is_device_connected():
+def is_device_connected() -> bool:
     return adb_manager.is_device_connected()
 
 
-def get_device_info():
+def get_device_info() -> Dict[str, str]:
     return adb_manager.get_device_info()
 
 
 if __name__ == "__main__":
-    print("ADB Path:", ADB_PATH)
+    print("ADB Path:", adb_manager.adb_path)
     print("Connected:", is_device_connected())
     print("Device Info:")
     print(get_device_info())
-

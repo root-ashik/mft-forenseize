@@ -18,6 +18,8 @@ from database.case_manager import list_cases, load_case
 from ui.case_wizard import CaseWizard
 from ui.dashboard import DashboardWindow
 from ui.welcome_screen import WelcomeScreen
+from core.debug.crash_handler import install_crash_handlers
+from core.debug.safe_ui import install_qt_exception_hook
 
 
 def apply_global_theme(app):
@@ -185,7 +187,9 @@ class MFTProApp(QMainWindow):
 
 
 def main():
+    install_crash_handlers()
     app = QApplication(sys.argv)
+    install_qt_exception_hook()
     apply_global_theme(app)
 
     window = MFTProApp()

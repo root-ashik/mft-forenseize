@@ -4,4 +4,5 @@ pandas
 reportlab
 openpyxl
 Pillow
+mutagen
 sqlite-utils

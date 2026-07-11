@@ -242,6 +242,43 @@ class CaseManager:
             "timestamp": timestamp,
         }
 
+    def get_custody_events(self, case_number: str, device_uid: Optional[str] = None) -> List[Dict[str, str]]:
+        """Return the ordered chain-of-custody event history for a case (optionally scoped to one device)."""
+        case_row = self.load_case(case_number)
+        if not case_row:
+            return []
+
+        with self.db._connect() as conn:
+            if device_uid:
+                device_row = conn.execute(
+                    "SELECT device_id FROM devices WHERE case_id = ? AND device_uid = ?",
+                    (case_row["case_id"], device_uid),
+                ).fetchone()
+                if device_row is None:
+                    rows = []
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM custody_events WHERE case_id = ? AND (device_id IS NULL OR device_id = ?) ORDER BY timestamp ASC",
+                        (case_row["case_id"], device_row["device_id"]),
+                    ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM custody_events WHERE case_id = ? ORDER BY timestamp ASC",
+                    (case_row["case_id"],),
+                ).fetchall()
+
+        return [
+            {
+                "event_id": row["event_id"],
+                "case_id": row["case_id"],
+                "device_id": row["device_id"],
+                "event_type": row["event_type"],
+                "event_message": row["event_message"],
+                "timestamp": row["timestamp"],
+            }
+            for row in rows
+        ]
+
 
 case_manager = CaseManager()
 
@@ -272,3 +309,7 @@ def create_device_record(case_number: str, device_uid: str, metadata: Optional[D
 
 def add_custody_event(case_id: int, event_type: str, event_message: str, device_id: Optional[int] = None) -> Dict[str, str]:
     return case_manager.add_custody_event(case_id, event_type, event_message, device_id)
+
+
+def get_custody_events(case_number: str, device_uid: Optional[str] = None) -> List[Dict[str, str]]:
+    return case_manager.get_custody_events(case_number, device_uid)

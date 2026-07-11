@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# MFT-Pro runtime data (case evidence must never be committed)
+cases/
+database/*.db
+logs/
+config/settings.json
+
+# Editor/OS noise
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

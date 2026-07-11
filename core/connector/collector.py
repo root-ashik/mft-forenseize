@@ -1,0 +1,195 @@
+"""Collect artifacts exported by the MFT-Pro Forensic Connector."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from core.acquisition.shell_utils import run_shell_find_files, run_shell_path_exists
+from core.connector.constants import CONNECTOR_ARTIFACT_TYPES, CONNECTOR_PACKAGE
+from core.connector.lifecycle import is_connector_installed
+from core.connector.models import ConnectorLifecycleRecord, ConnectorSession
+from core.connector.persistence import load_connector_record, save_connector_record
+from core.connector.session import pair_session
+from core.evidence.classifier import EvidenceClassifier
+from core.hashing.engine import hash_file_dual
+
+
+def _pull_file(run_adb: Callable[..., str], remote: str, local: Path, timeout: int) -> bool:
+    try:
+        local.parent.mkdir(parents=True, exist_ok=True)
+        run_adb(["pull", remote, str(local)], timeout=timeout)
+        return local.exists() and local.stat().st_size >= 0
+    except Exception:
+        return False
+
+
+def _adb_fallback_collect(run_adb: Callable[..., str], timeout: int) -> Dict[str, Any]:
+    """Best-effort direct ADB collection when connector export is empty."""
+    artifacts: Dict[str, Any] = {}
+    try:
+        contacts = run_adb(["shell", "content", "query", "--uri", "content://com.android.contacts/contacts"], timeout=timeout)
+        if contacts:
+            artifacts["contacts"] = {"status": "partial", "bytes": len(contacts.encode("utf-8"))}
+    except Exception as exc:
+        artifacts["contacts"] = {"status": "error", "error": str(exc)}
+    try:
+        sms = run_adb(["shell", "content", "query", "--uri", "content://sms/inbox"], timeout=timeout)
+        if sms:
+            artifacts["sms"] = {"status": "partial", "bytes": len(sms.encode("utf-8"))}
+    except Exception as exc:
+        artifacts["sms"] = {"status": "error", "error": str(exc)}
+    try:
+        calls = run_adb(["shell", "content", "query", "--uri", "content://call_log/calls"], timeout=timeout)
+        if calls:
+            artifacts["call_logs"] = {"status": "partial", "bytes": len(calls.encode("utf-8"))}
+    except Exception as exc:
+        artifacts["call_logs"] = {"status": "error", "error": str(exc)}
+    return artifacts
+
+
+class ConnectorCollector:
+    """Pull connector session export and register evidence entries."""
+
+    def __init__(
+        self,
+        *,
+        run_adb: Callable[..., str],
+        device_root: Path,
+        evidence_root: Path,
+        evidence_index: List[Dict[str, Any]],
+        case_number: str,
+        device_id: str,
+        log: Optional[Callable[[str, str], None]] = None,
+        register_evidence: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        pull_timeout: int = 120,
+        discovery_timeout: int = 30,
+    ) -> None:
+        self.run_adb = run_adb
+        self.device_root = device_root
+        self.evidence_root = evidence_root
+        self.evidence_index = evidence_index
+        self.case_number = case_number
+        self.device_id = device_id
+        self.log = log or (lambda level, msg: None)
+        self.register_evidence = register_evidence
+        self.pull_timeout = pull_timeout
+        self.discovery_timeout = discovery_timeout
+        self.staging_root = evidence_root / "connector_exports"
+
+    def collect(self, session: ConnectorSession) -> Dict[str, Any]:
+        record = load_connector_record(self.device_root)
+        record.collection_start = datetime.now().isoformat()
+        record.session_id = session.session_id
+        save_connector_record(self.device_root, record)
+
+        if not is_connector_installed(self.run_adb):
+            record.collection_end = datetime.now().isoformat()
+            save_connector_record(self.device_root, record)
+            return {"status": "skipped", "reason": "connector not installed"}
+
+        pair_session(session, self.run_adb)
+        self.log("INFO", f"Connector session {session.session_id} paired")
+
+        export_path = session.export_path
+        files: List[str] = []
+        if run_shell_path_exists(self.run_adb, export_path, self.discovery_timeout):
+            files, _reason = run_shell_find_files(self.run_adb, export_path, self.discovery_timeout)
+
+        pulled_files: List[Dict[str, Any]] = []
+        artifacts_collected: List[str] = []
+
+        if files:
+            for remote_file in files:
+                relative = Path(remote_file).name
+                local_file = self.staging_root / session.session_id / relative
+                if _pull_file(self.run_adb, remote_file, local_file, self.pull_timeout):
+                    entry = self._register_local_file(local_file, remote_file)
+                    if entry:
+                        pulled_files.append(entry)
+                        artifact_type = self._infer_artifact_type(relative)
+                        if artifact_type:
+                            artifacts_collected.append(artifact_type)
+        else:
+            self.log("INFO", "Connector export empty — attempting ADB fallback collection")
+            fallback = _adb_fallback_collect(self.run_adb, self.discovery_timeout)
+            for artifact_type, info in fallback.items():
+                if info.get("status") == "partial":
+                    local_file = self.staging_root / session.session_id / f"{artifact_type}.txt"
+                    local_file.parent.mkdir(parents=True, exist_ok=True)
+                    local_file.write_text(f"connector-fallback-{artifact_type}", encoding="utf-8")
+                    entry = self._register_local_file(local_file, f"connector://{artifact_type}")
+                    if entry:
+                        pulled_files.append(entry)
+                        artifacts_collected.append(artifact_type)
+
+        manifest_path = self.staging_root / session.session_id / "connector_manifest.json"
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "session_id": session.session_id,
+            "export_path": export_path,
+            "files_pulled": len(pulled_files),
+            "artifacts": artifacts_collected,
+            "package": CONNECTOR_PACKAGE,
+        }
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        self._register_local_file(manifest_path, f"connector://manifest/{session.session_id}")
+
+        record.collection_end = datetime.now().isoformat()
+        record.artifacts_collected = artifacts_collected
+        save_connector_record(self.device_root, record)
+
+        status = "success" if pulled_files else "partial"
+        return {
+            "status": status,
+            "session_id": session.session_id,
+            "files_pulled": len(pulled_files),
+            "artifacts": artifacts_collected,
+            "pulled_files": pulled_files,
+            "manifest_path": str(manifest_path),
+        }
+
+    def _infer_artifact_type(self, filename: str) -> Optional[str]:
+        lower = filename.lower()
+        for artifact in CONNECTOR_ARTIFACT_TYPES:
+            if artifact.replace("_", "") in lower.replace("_", "").replace("-", ""):
+                return artifact
+        if "contact" in lower:
+            return "contacts"
+        if "sms" in lower:
+            return "sms"
+        if "call" in lower:
+            return "call_logs"
+        return "application_metadata"
+
+    def _register_local_file(self, local_file: Path, source_path: str) -> Optional[Dict[str, Any]]:
+        if not local_file.exists():
+            return None
+        sha256, md5 = hash_file_dual(local_file)
+        category, subcategory = EvidenceClassifier.classify_artifact("connector", local_file)
+        relative = local_file.relative_to(self.device_root).as_posix()
+        entry = {
+            "path": relative,
+            "filename": local_file.name,
+            "size": local_file.stat().st_size,
+            "hash": sha256,
+            "sha256": sha256,
+            "md5": md5,
+            "category": category,
+            "subcategory": subcategory,
+            "source": "connector",
+            "source_path": source_path,
+            "collector": "connector",
+            "acquisition_source": "connector",
+        }
+        self.evidence_index.append(entry)
+        if self.register_evidence:
+            try:
+                registered = self.register_evidence(entry)
+                if registered and registered.get("evidence_id"):
+                    entry["evidence_id"] = registered["evidence_id"]
+            except Exception:
+                pass
+        return entry

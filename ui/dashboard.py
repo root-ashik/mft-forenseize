@@ -6,6 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QThread, QObject, Signal, QTimer
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -25,11 +26,20 @@ from core.adb_manager import adb_manager, get_device_info, is_device_connected
 from core.evidence_manager import EvidenceManager
 from core.extraction_manager import ExtractionManager
 from database.case_manager import create_device_record, get_device_record
+from ui.acquisition_wizard import AcquisitionWizard
 from ui.case_dialog import CaseDialog
 from ui.device_panel import DevicePanel
+from ui.conversation_viewer import ConversationViewer
 from ui.evidence_viewer import EvidenceViewer
 from ui.reports_view import ReportsView
 from ui.settings import SettingsView
+from ui.timeline_viewer import TimelineViewer
+from ui.validation_viewer import ValidationViewer
+from ui.acquisition_diagnostics_viewer import AcquisitionDiagnosticsViewer
+from core.debug.resume_info import build_resume_information
+from core.debug.connector_resume import build_connector_crash_information
+from ui.connector_prompts import prompt_connector_crash_recovery
+from core.debug.safe_ui import safe_slot
 
 
 def get_airplane_mode_status():
@@ -115,6 +125,7 @@ class StatusRow(QWidget):
 
 class AcquisitionWorker(QObject):
     progress = Signal(int, str)
+    telemetry = Signal(object)
     log = Signal(str)
     finished = Signal(dict)
     failed = Signal(str)
@@ -126,6 +137,7 @@ class AcquisitionWorker(QObject):
     def run(self):
         try:
             self.manager.set_progress_callback(self._handle_progress)
+            self.manager.set_telemetry_callback(self._handle_telemetry)
             self.manager.set_log_callback(self.log.emit)
             result = self.manager.run_full_acquisition()
             self.finished.emit(result)
@@ -134,6 +146,9 @@ class AcquisitionWorker(QObject):
 
     def _handle_progress(self, value, detail):
         self.progress.emit(value, detail or "")
+
+    def _handle_telemetry(self, telemetry):
+        self.telemetry.emit(telemetry)
 
 
 class DashboardWindow(QMainWindow):
@@ -162,9 +177,65 @@ class DashboardWindow(QMainWindow):
         self.refresh_timer.timeout.connect(self.refresh_device_status)
         self.acquisition_thread = None
         self.acquisition_worker = None
+        self._pending_device_root = None
+        self.evidence_viewer = None
+        self.timeline_viewer = None
         self._build_ui()
         self.refresh_timer.start()
         self.check_device()
+        self._refresh_resume_banner()
+        self._check_connector_crash_recovery()
+
+    def _refresh_resume_banner(self) -> None:
+        if not self.current_case:
+            self.resume_banner.setVisible(False)
+            return
+        case_path = self._build_case_path()
+        device_id = self.current_device or "device_1"
+        device_root = case_path / "devices" / device_id
+        info = build_resume_information(device_root)
+        if not info:
+            self.resume_banner.setVisible(False)
+            return
+        self.resume_banner.setText(
+            "\n".join(
+                [
+                    info.get("message", "Previous acquisition terminated unexpectedly."),
+                    f"Last completed stage: {info.get('last_completed_stage') or '—'}",
+                    f"Last collector: {info.get('last_collector') or '—'}",
+                    f"Evidence recovered: {info.get('evidence_recovered', 0)} files",
+                    "Resume available — start acquisition again to continue from the last checkpoint.",
+                ]
+            )
+        )
+        self.resume_banner.setVisible(True)
+
+    def _check_connector_crash_recovery(self) -> None:
+        if not self.current_case or not self.device_connected:
+            return
+        case_path = self._build_case_path()
+        device_id = self.current_device or "device_1"
+        device_root = case_path / "devices" / device_id
+        info = build_connector_crash_information(device_root, adb_manager.run_adb)
+        if not info or not info.get("connector_still_installed"):
+            return
+
+        choice = prompt_connector_crash_recovery(self)
+        if choice == "remove":
+            manager = ExtractionManager(
+                adb_manager=adb_manager,
+                case_path=str(case_path),
+                device_id=device_id,
+                case_number=self.current_case,
+            )
+            result = manager.remove_connector_after_crash("remove")
+            if result.get("connector_removed"):
+                self._append_log("[INFO] MFT-Pro Connector removed after incomplete acquisition.")
+            else:
+                self._append_log(f"[WARNING] Connector removal failed: {result.get('error', 'unknown')}")
+        elif choice == "resume":
+            self._append_log("[INFO] Resume acquisition — reopening Intelligent Acquisition Manager.")
+            self.acquire_device()
 
     def _build_ui(self):
         central_widget = QWidget(self)
@@ -208,6 +279,10 @@ class DashboardWindow(QMainWindow):
             ("ℹ", "Device Information", lambda: self._switch_page(1)),
             ("⇩", "Extraction", lambda: self._switch_page(0)),
             ("◫", "Evidence Viewer", self.open_evidence_viewer),
+            ("◷", "Timeline", self.open_timeline_viewer),
+            ("💬", "Conversations", self.open_conversation_viewer),
+            ("✓", "Validation Lab", self.open_validation_viewer),
+            ("⎈", "Diagnostics", self.open_diagnostics_viewer),
             ("▤", "Reports", lambda: self._switch_page(2)),
             ("⚙", "Settings", lambda: self._switch_page(3)),
             ("+", "New Case", self.open_case_dialog),
@@ -397,6 +472,22 @@ class DashboardWindow(QMainWindow):
         self.current_stage_label.setObjectName("muted")
         layout.addWidget(self.current_stage_label)
 
+        self.progress_detail_label = QLabel("")
+        self.progress_detail_label.setObjectName("muted")
+        self.progress_detail_label.setWordWrap(True)
+        layout.addWidget(self.progress_detail_label)
+
+        self.coverage_label = QLabel("")
+        self.coverage_label.setObjectName("muted")
+        self.coverage_label.setWordWrap(True)
+        layout.addWidget(self.coverage_label)
+
+        self.resume_banner = QLabel("")
+        self.resume_banner.setObjectName("muted")
+        self.resume_banner.setWordWrap(True)
+        self.resume_banner.setVisible(False)
+        layout.addWidget(self.resume_banner)
+
         self.logs = QTextEdit(self)
         self.logs.setObjectName("log-viewer")
         self.logs.setReadOnly(True)
@@ -435,12 +526,66 @@ class DashboardWindow(QMainWindow):
         if not message:
             return
         self.logs.append(message)
-        QApplication.processEvents()
+
+    def _format_eta(self, seconds):
+        if seconds is None:
+            return "—"
+        seconds = max(0, int(seconds))
+        minutes, secs = divmod(seconds, 60)
+        hours, minutes = divmod(minutes, 60)
+        if hours:
+            return f"{hours}h {minutes}m"
+        if minutes:
+            return f"{minutes}m {secs}s"
+        return f"{secs}s"
+
+    def _format_speed(self, bytes_per_sec):
+        if not bytes_per_sec:
+            return "—"
+        return f"{self._format_size(bytes_per_sec)}/s"
+
+    @safe_slot
+    def _on_acquisition_telemetry(self, telemetry):
+        remaining_files = max((telemetry.files_total or 0) - (telemetry.files_done or 0), 0)
+        detail_lines = [
+            f"Stage: {getattr(telemetry, 'current_stage', '') or getattr(telemetry, 'phase', 'acquisition').replace('_', ' ').title()}",
+            f"Application: {getattr(telemetry, 'current_application', '') or telemetry.collector or '—'}",
+            f"Artifact: {getattr(telemetry, 'current_artifact', '') or '—'}",
+            f"Files: {telemetry.files_done} / {telemetry.files_total} ({remaining_files} remaining)",
+            f"Bytes copied: {self._format_size(telemetry.bytes_done)}",
+            f"Remaining: {self._format_size(max((telemetry.bytes_total or 0) - (telemetry.bytes_done or 0), 0))}",
+            f"Speed: {self._format_speed(telemetry.speed_bytes_per_sec)}",
+            f"ETA: {self._format_eta(telemetry.eta_seconds)}",
+            f"Elapsed: {getattr(telemetry, 'elapsed_seconds', 0):.0f}s",
+        ]
+        if getattr(telemetry, "current_file", ""):
+            detail_lines.append(f"Current file: {telemetry.current_file}")
+        self.progress_detail_label.setText("\n".join(detail_lines))
+        self.progress_bar.setValue(telemetry.percent)
+
+    @safe_slot
+    def _on_acquisition_progress(self, value, detail):
+        self.progress_bar.setValue(value)
+        if detail:
+            self.current_stage_label.setText(detail)
+            if not detail.startswith("["):
+                self._append_log(f"[INFO] {detail}")
 
     def _normalize_device_id(self, info):
         raw_value = info.get("serial") or info.get("model") or "device"
         normalized = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_value).strip("_")
         return normalized or "device"
+
+    def open_case_dialog(self):
+        dialog = CaseDialog(self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            case_number = dialog.case_number_input.text().strip()
+            if case_number:
+                self.current_case = case_number
+                self.view_evidence_btn.setEnabled(True)
+                self._append_log("[SUCCESS] Case created successfully.")
+                self._append_log("[INFO] Ready for acquisition.")
+                self._update_extraction_button_state()
 
     def _build_case_path(self):
         return Path(__file__).resolve().parent.parent / "cases" / self.current_case
@@ -487,43 +632,66 @@ class DashboardWindow(QMainWindow):
         self.hash_count_value.setText(str(len(evidence_items)))
         self.category_count_value.setText(str(len(categories)))
 
-    def _on_acquisition_progress(self, value, detail):
-        self.progress_bar.setValue(value)
-        if detail:
-            stage_messages = {
-                "device_information": "Device information extracted",
-                "installed_apps": "Installed apps extracted",
-                "media_files": "Media extracted",
-                "downloads": "Downloads extracted",
-                "documents": "Documents extracted",
-                "music": "Music extracted",
-                "whatsapp_media": "WhatsApp media extracted",
-                "file_system_inventory": "File inventory generated",
-            }
-            message = stage_messages.get(detail, detail.replace("_", " ").title())
-            self.current_stage_label.setText(message)
-            self._append_log(f"[INFO] {message}")
-
-    def open_case_dialog(self):
-        dialog = CaseDialog(self)
-        if dialog.exec() == dialog.Accepted:
-            case_number = dialog.case_number_input.text().strip()
-            if case_number:
-                self.current_case = case_number
-                self.view_evidence_btn.setEnabled(True)
-                self._append_log("[SUCCESS] Case created successfully.")
-                self._append_log("[INFO] Ready for acquisition.")
-                self._update_extraction_button_state()
-
     def open_evidence_viewer(self):
         if not self.current_case:
             QMessageBox.warning(self, "No Case Selected", "Open or create a case to view evidence.")
             return
 
         self.evidence_viewer = EvidenceViewer(case_number=self.current_case, device_uid=self.current_device)
+        self.evidence_viewer.start_acquisition_requested.connect(self._handle_start_acquisition_from_viewer)
         self.evidence_viewer.show()
         self.evidence_viewer.raise_()
         self.evidence_viewer.activateWindow()
+
+    def open_timeline_viewer(self):
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case Selected", "Open or create a case to view its timeline.")
+            return
+
+        self.timeline_viewer = TimelineViewer(case_number=self.current_case, device_uid=self.current_device)
+        self.timeline_viewer.show()
+        self.timeline_viewer.raise_()
+        self.timeline_viewer.activateWindow()
+
+    def open_conversation_viewer(self):
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case Selected", "Open or create a case to view conversations.")
+            return
+
+        self.conversation_viewer = ConversationViewer(case_number=self.current_case, device_uid=self.current_device)
+        self.conversation_viewer.show()
+        self.conversation_viewer.raise_()
+        self.conversation_viewer.activateWindow()
+
+    def open_validation_viewer(self):
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case Selected", "Open or create a case to view validation reports.")
+            return
+
+        self.validation_viewer = ValidationViewer(case_number=self.current_case, device_uid=self.current_device)
+        self.validation_viewer.show()
+        self.validation_viewer.raise_()
+        self.validation_viewer.activateWindow()
+
+    def open_diagnostics_viewer(self):
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case Selected", "Open or create a case to view acquisition diagnostics.")
+            return
+
+        self.diagnostics_viewer = AcquisitionDiagnosticsViewer(case_number=self.current_case, device_uid=self.current_device)
+        self.diagnostics_viewer.show()
+        self.diagnostics_viewer.raise_()
+        self.diagnostics_viewer.activateWindow()
+
+    def _handle_start_acquisition_from_viewer(self):
+        """Bring the dashboard forward and trigger acquisition from the evidence viewer's empty state."""
+        if self.evidence_viewer is not None:
+            self.evidence_viewer.close()
+        self._switch_page(0)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.acquire_device()
 
     def acquire_device(self):
         if not self.current_case:
@@ -532,6 +700,10 @@ class DashboardWindow(QMainWindow):
 
         if not self.device_connected:
             QMessageBox.warning(self, "No Device Connected", "Please connect and authorize a device before acquisition.")
+            return
+
+        if self.acquisition_thread is not None and self.acquisition_thread.isRunning():
+            QMessageBox.warning(self, "Acquisition In Progress", "An acquisition is already running for this case.")
             return
 
         case_path = self._build_case_path()
@@ -551,8 +723,9 @@ class DashboardWindow(QMainWindow):
             self._append_log("[INFO] Reusing existing device record")
 
         self.progress_bar.setValue(0)
+        self.progress_detail_label.clear()
+        self.coverage_label.clear()
         self.extract_btn.setEnabled(False)
-        QApplication.processEvents()
 
         manager = ExtractionManager(
             adb_manager=adb_manager,
@@ -560,39 +733,81 @@ class DashboardWindow(QMainWindow):
             device_id=device_id,
             case_number=self.current_case,
         )
-        self._start_acquisition(manager, device_root)
 
-    def _start_acquisition(self, manager, device_root):
-        self._cleanup_acquisition_worker()
-        self.acquisition_thread = QThread(self)
-        self.acquisition_worker = AcquisitionWorker(manager)
-        self.acquisition_worker.moveToThread(self.acquisition_thread)
-        self.acquisition_thread.started.connect(self.acquisition_worker.run)
-        self.acquisition_worker.progress.connect(self._on_acquisition_progress)
-        self.acquisition_worker.log.connect(self._append_log)
-        self.acquisition_worker.finished.connect(lambda result: self._on_acquisition_finished(result, device_root))
-        self.acquisition_worker.failed.connect(self._on_acquisition_failed)
-        self.acquisition_thread.start()
+        wizard = AcquisitionWizard(
+            manager=manager,
+            case_number=self.current_case,
+            device_info=self.current_device_info or {},
+            parent=self,
+        )
+        wizard.acquisition_finished.connect(lambda result: self._on_wizard_acquisition_finished(result, device_root))
+        if wizard.exec() != QDialog.DialogCode.Accepted:
+            self.extract_btn.setEnabled(bool(self.current_case) and self.device_connected)
+            return
 
-    def _cleanup_acquisition_worker(self):
-        if self.acquisition_thread is not None and self.acquisition_thread.isRunning():
-            self.acquisition_thread.quit()
-            self.acquisition_thread.wait(1000)
-        if self.acquisition_worker is not None:
-            self.acquisition_worker.deleteLater()
-        if self.acquisition_thread is not None:
-            self.acquisition_thread.deleteLater()
-        self.acquisition_thread = None
-        self.acquisition_worker = None
-
-    def _on_acquisition_finished(self, result, device_root):
-        self._cleanup_acquisition_worker()
+    def _on_wizard_acquisition_finished(self, result, device_root):
         if result.get("status") != "success":
             self._append_log(f"[ERROR] Acquisition ended with error: {result.get('error', 'Acquisition failed')}")
             QMessageBox.critical(self, "Acquisition Failed", f"The acquisition failed: {result.get('error', 'Acquisition failed')}")
         else:
             self._append_log("[SUCCESS] Acquisition complete")
-            self._update_results_card(result.get("summary", {}))
+            summary = result.get("summary", {})
+            self._update_results_card(summary)
+            self._update_coverage_display(summary.get("coverage_report", {}))
+            quality = summary.get("quality_score", {})
+            if quality:
+                self.coverage_label.setText(
+                    self.coverage_label.text()
+                    + f"\n\nQuality Score: {quality.get('score', 0)}/100 ({quality.get('grade', '-')})"
+                )
+            QMessageBox.information(self, "Acquisition Complete", "The acquisition completed successfully.")
+        self.extract_btn.setEnabled(bool(self.current_case) and self.device_connected)
+
+    def _start_acquisition_legacy(self, manager, device_root):
+        self._pending_device_root = device_root
+        self.acquisition_thread = QThread(self)
+        self.acquisition_worker = AcquisitionWorker(manager)
+        self.acquisition_worker.moveToThread(self.acquisition_thread)
+
+        self.acquisition_thread.started.connect(self.acquisition_worker.run)
+        self.acquisition_worker.progress.connect(self._on_acquisition_progress)
+        self.acquisition_worker.telemetry.connect(self._on_acquisition_telemetry)
+        self.acquisition_worker.log.connect(self._append_log)
+        self.acquisition_worker.finished.connect(self._on_acquisition_finished)
+        self.acquisition_worker.failed.connect(self._on_acquisition_failed)
+
+        # `finished`/`failed` here are connected to bound QThread/QObject
+        # slots (not lambdas) so Qt can correctly detect that the worker
+        # lives on `acquisition_thread` while `self` lives on the GUI
+        # thread, and queues them appropriately. Cleanup only happens once
+        # `acquisition_thread.finished` fires, i.e. after the thread's
+        # event loop has actually stopped -- this avoids deleting a QThread
+        # that is still running and avoids a thread ever waiting on itself.
+        self.acquisition_worker.finished.connect(self.acquisition_thread.quit)
+        self.acquisition_worker.failed.connect(self.acquisition_thread.quit)
+        self.acquisition_thread.finished.connect(self._on_acquisition_thread_finished)
+
+        self.acquisition_thread.start()
+
+    def _on_acquisition_thread_finished(self):
+        """Release the worker/thread once the thread's event loop has exited."""
+        if self.acquisition_worker is not None:
+            self.acquisition_worker.deleteLater()
+            self.acquisition_worker = None
+        if self.acquisition_thread is not None:
+            self.acquisition_thread.deleteLater()
+            self.acquisition_thread = None
+
+    def _on_acquisition_finished(self, result):
+        device_root = self._pending_device_root
+        if result.get("status") != "success":
+            self._append_log(f"[ERROR] Acquisition ended with error: {result.get('error', 'Acquisition failed')}")
+            QMessageBox.critical(self, "Acquisition Failed", f"The acquisition failed: {result.get('error', 'Acquisition failed')}")
+        else:
+            self._append_log("[SUCCESS] Acquisition complete")
+            summary = result.get("summary", {})
+            self._update_results_card(summary)
+            self._update_coverage_display(summary.get("coverage_report", {}))
             self._append_log(f"[INFO] Total Evidence Files: {self.evidence_count_value.text()}")
             self._append_log(f"[INFO] Total Evidence Size: {self.evidence_size_value.text()}")
             self._append_log(f"[INFO] Total Hashes: {self.hash_count_value.text()}")
@@ -607,8 +822,31 @@ class DashboardWindow(QMainWindow):
             QMessageBox.information(self, "Acquisition Complete", "The acquisition completed successfully.")
         self.extract_btn.setEnabled(bool(self.current_case) and self.device_connected)
 
+    def _update_coverage_display(self, coverage_report):
+        if not coverage_report:
+            self.coverage_label.clear()
+            return
+        lines = ["Coverage:"]
+        messaging = coverage_report.get("messaging") or {}
+        for app_name, status in messaging.items():
+            if not isinstance(status, dict):
+                continue
+            media = "✓" if status.get("media") else "✗"
+            database = "✓" if status.get("database") else "✗"
+            line = f"{app_name.title()}: Media {media}  Database {database}"
+            if status.get("reason"):
+                line += f"  ({status['reason']})"
+            lines.append(line)
+        artifacts = coverage_report.get("artifacts") or {}
+        for key in ("browser_history", "wifi", "downloads"):
+            item = artifacts.get(key) or {}
+            if isinstance(item, dict):
+                mark = "YES" if item.get("acquired") else "NO"
+                reason = f" — {item['reason']}" if item.get("reason") else ""
+                lines.append(f"{key.replace('_', ' ').title()}: {mark}{reason}")
+        self.coverage_label.setText("\n".join(lines))
+
     def _on_acquisition_failed(self, message):
-        self._cleanup_acquisition_worker()
         self._append_log(f"[ERROR] Acquisition failed: {message}")
         QMessageBox.critical(self, "Acquisition Failed", f"The acquisition failed: {message}")
         self.extract_btn.setEnabled(bool(self.current_case) and self.device_connected)
@@ -642,6 +880,7 @@ class DashboardWindow(QMainWindow):
         self.storage_value.setText(info.get("storage", "Not Connected"))
         self.device_panel.update_device_info(info)
 
+    @safe_slot
     def refresh_device_status(self):
         try:
             self.check_device()

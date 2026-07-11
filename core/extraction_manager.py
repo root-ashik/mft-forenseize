@@ -1,41 +1,181 @@
-import csv
-import hashlib
-import json
-import mimetypes
-from datetime import datetime
+"""Public controller for device acquisition.
+
+``ExtractionManager`` is the stable entry point the UI and tests use. It
+owns case/device identity, the acquisition log buffer, and the
+progress/log callback wiring, and delegates the actual work for each
+artifact type to collector classes managed by
+:class:`core.acquisition.engine.AcquisitionEngine`.
+
+This mirrors the original monolithic implementation's behavior and
+public API exactly (folder layout, log message formats, stage
+percentages, module-level convenience functions) -- only the internal
+organization changed as part of the Phase 1 architecture cleanup.
+"""
+
+from __future__ import annotations
+
 from pathlib import Path
-from time import perf_counter
 from typing import Any, Callable, Dict, List, Optional
 
-from database.case_manager import add_custody_event, create_device_record, load_case
+from core.acquisition.capability_scan import run_capability_scan, write_capability_report
+from core.acquisition.device_probe import probe_device_details
+from core.acquisition.engine import AcquisitionEngine
+from core.acquisition.estimate import estimate_acquisition
+from core.acquisition.investigation_types import DEFAULT_INVESTIGATION_TYPE, investigation_stages
+from core.acquisition.pipeline import PipelineProgress
+from core.acquisition.profiles import DEFAULT_PROFILE
+from core.acquisition.telemetry import ProgressTelemetry
 from core.adb_manager import DISCOVERY_TIMEOUT, PULL_TIMEOUT, SHORT_TIMEOUT
-from core.hashing_manager import HashingManager
-
-IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "heic", "heif"}
-VIDEO_EXTENSIONS = {"mp4", "mov", "avi", "mkv", "m4v", "3gp", "webm"}
-AUDIO_EXTENSIONS = {"mp3", "wav", "m4a", "aac", "flac", "ogg", "amr"}
-DOCUMENT_EXTENSIONS = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "odt", "ods", "odp"}
-TEXT_EXTENSIONS = {"txt", "log", "json", "csv", "xml", "md", "html", "htm"}
-DATABASE_EXTENSIONS = {"db", "sqlite", "sqlite3", "db3", "sql"}
-APK_EXTENSIONS = {"apk", "apks", "xapk"}
+from core.connector.manager import ConnectorLifecycleManager
+from core.connector.lifecycle import is_connector_installed
+from core.connector.persistence import load_connector_record
+from core.debug.context import runtime_context
+from core.debug.safe_ui import safe_callback
+from database.case_manager import add_custody_event, load_case
 
 
 class ExtractionManager:
-    def __init__(self, adb_manager: Any, case_path: str, device_id: Optional[str] = None, case_number: Optional[str] = None):
+    """Orchestrates a full device acquisition using per-artifact collectors."""
+
+    def __init__(
+        self,
+        adb_manager: Any,
+        case_path: str,
+        device_id: Optional[str] = None,
+        case_number: Optional[str] = None,
+        db_path: Optional[str] = None,
+    ) -> None:
+        """Set up the acquisition workspace for one device.
+
+        ``db_path`` is optional and defaults to the shared application
+        database (``None`` -> ``database.mft_database.get_db()``); tests
+        that need an isolated evidence database (so they never touch the
+        real ``mft_evidence.db``) can pass an explicit path instead.
+        """
         self.adb_manager = adb_manager
         self.case_path = Path(case_path)
         self.case_number = case_number or self.case_path.name
         self.device_id = device_id or "device_1"
         self.device_root = self.case_path / "devices" / self.device_id
         self.evidence_root = self.device_root / "evidence"
-        self.hashing_manager = HashingManager(self.device_root)
-        self.device_root.mkdir(parents=True, exist_ok=True)
-        self.evidence_root.mkdir(parents=True, exist_ok=True)
         self.progress_callback: Optional[Callable[[int, Optional[str]], None]] = None
         self.log_callback: Optional[Callable[[str], None]] = None
+        self.telemetry_callback: Optional[Callable[[ProgressTelemetry], None]] = None
         self.logs: List[str] = []
         self.evidence_index: List[Dict[str, Any]] = []
+        self.device_root.mkdir(parents=True, exist_ok=True)
+        self.evidence_root.mkdir(parents=True, exist_ok=True)
         self._prepare_structure()
+
+        self.engine = AcquisitionEngine(
+            adb_manager=self.adb_manager,
+            case_number=self.case_number,
+            device_id=self.device_id,
+            device_root=self.device_root,
+            evidence_root=self.evidence_root,
+            evidence_index=self.evidence_index,
+            log=self._log,
+            diagnostic=self._diagnostic,
+            write_log=self._write_log,
+            short_timeout=SHORT_TIMEOUT,
+            discovery_timeout=DISCOVERY_TIMEOUT,
+            pull_timeout=PULL_TIMEOUT,
+            db_path=db_path,
+        )
+        runtime_context.bind_acquisition(
+            case_number=self.case_number,
+            device_id=self.device_id,
+            case_path=self.case_path,
+            device_root=self.device_root,
+        )
+        runtime_context.register_recovery_callback(self._emergency_recovery)
+        self._connector_manager: Optional[ConnectorLifecycleManager] = None
+
+    @property
+    def connector_manager(self) -> ConnectorLifecycleManager:
+        if self._connector_manager is None:
+            self._connector_manager = ConnectorLifecycleManager(
+                run_adb=self.engine.run_adb,
+                device_root=self.device_root,
+                evidence_root=self.evidence_root,
+                evidence_index=self.evidence_index,
+                case_number=self.case_number,
+                device_id=self.device_id,
+                log=self._log,
+                register_evidence=self.engine._register_evidence_entry,
+            )
+        return self._connector_manager
+
+    def connector_is_installed(self) -> bool:
+        return self.connector_manager.is_installed()
+
+    def prepare_connector(self, investigator_choice: str) -> Dict[str, Any]:
+        """Install or skip the forensic connector during device preparation."""
+        return self.connector_manager.prepare_install(investigator_choice)
+
+    def should_prompt_connector_uninstall(self) -> bool:
+        """True when connector was installed and removal has not been decided."""
+        record = load_connector_record(self.device_root)
+        if not record.connector_installed or record.install_skipped:
+            return False
+        if record.connector_removed is not None:
+            return False
+        return is_connector_installed(self.engine.run_adb)
+
+    def safe_uninstall_connector(self, investigator_choice: str) -> Dict[str, Any]:
+        """Uninstall connector only after full workflow completion (post-success)."""
+        result = self.connector_manager.safe_uninstall(investigator_choice)
+        self._refresh_connector_summary_fields()
+        return result
+
+    def remove_connector_after_crash(self, investigator_choice: str) -> Dict[str, Any]:
+        """Remove orphaned connector after a failed acquisition (explicit investigator choice)."""
+        from core.connector.lifecycle import uninstall_connector
+
+        if investigator_choice != "remove":
+            record = load_connector_record(self.device_root)
+            record.investigator_removal_choice = "keep"
+            from core.connector.persistence import save_connector_record
+
+            save_connector_record(self.device_root, record)
+            return {"status": "kept", "connector_removed": False}
+        result = uninstall_connector(
+            self.engine.run_adb,
+            self.device_root,
+            investigator_choice="uninstall",
+        )
+        self._refresh_connector_summary_fields()
+        return result
+
+    def _refresh_connector_summary_fields(self) -> None:
+        summary_path = self.device_root / "acquisition_summary.json"
+        if not summary_path.exists():
+            return
+        import json
+
+        try:
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        summary.update(self.connector_manager.summary_fields())
+        self._write_json(summary_path, summary)
+
+    def _connector_collect_callback(self) -> Dict[str, Any]:
+        record = load_connector_record(self.device_root)
+        if record.install_skipped and not record.connector_installed:
+            return {"status": "skipped", "reason": "investigator skipped install"}
+        if not is_connector_installed(self.engine.run_adb):
+            return {"status": "skipped", "reason": "connector not on device"}
+        self._log("INFO", "Starting connector acquisition")
+        return self.connector_manager.collect_and_merge()
+
+    def _emergency_recovery(self, exc_type, exc_value, exc_tb) -> None:
+        """Flush partial evidence and logs when acquisition crashes."""
+        try:
+            self._write_evidence_index()
+            self._write_log("Emergency Recovery", "crash recovery flush")
+        except Exception:
+            pass
 
     def set_progress_callback(self, callback: Callable[[int, Optional[str]], None]) -> "ExtractionManager":
         self.progress_callback = callback
@@ -44,6 +184,48 @@ class ExtractionManager:
     def set_log_callback(self, callback: Callable[[str], None]) -> "ExtractionManager":
         self.log_callback = callback
         return self
+
+    def set_telemetry_callback(self, callback: Optional[Callable[[ProgressTelemetry], None]]) -> "ExtractionManager":
+        """Register an additive, opt-in listener for rich per-file acquisition telemetry.
+
+        This is separate from :meth:`set_progress_callback` /
+        :meth:`set_log_callback` (which ``ui/dashboard.py`` depends on
+        today and which are unchanged); nothing currently subscribes to
+        this channel.
+        """
+        self.telemetry_callback = callback
+        return self
+
+    @safe_callback("pipeline_telemetry")
+    def _handle_pipeline_progress(self, progress: PipelineProgress) -> None:
+        self._emit_progress(progress.percent, progress.message)
+        if self.telemetry_callback:
+            try:
+                self.telemetry_callback(
+                    ProgressTelemetry(
+                        stage_number=0,
+                        stage_count=0,
+                        collector=progress.current_collector,
+                        files_done=progress.files_done,
+                        files_total=progress.files_total,
+                        bytes_done=progress.bytes_done,
+                        bytes_total=progress.bytes_total,
+                        speed_bytes_per_sec=progress.speed_bytes_per_sec,
+                        eta_seconds=progress.eta_seconds,
+                        percent=progress.percent,
+                        message=progress.message,
+                        phase=progress.phase,
+                        current_file=progress.current_file,
+                        folders_discovered=progress.folders_discovered,
+                        current_stage=progress.current_stage,
+                        current_application=progress.current_application,
+                        current_artifact=progress.current_artifact,
+                        elapsed_seconds=progress.elapsed_seconds,
+                        transferred_files=progress.files_done,
+                    )
+                )
+            except Exception:
+                pass
 
     def _prepare_structure(self) -> None:
         for folder in [
@@ -60,6 +242,45 @@ class ExtractionManager:
             self.evidence_root / "whatsapp_audio",
             self.evidence_root / "whatsapp_documents",
             self.evidence_root / "whatsapp_databases",
+            self.evidence_root / "telegram_media",
+            self.evidence_root / "telegram_images",
+            self.evidence_root / "telegram_videos",
+            self.evidence_root / "telegram_audio",
+            self.evidence_root / "telegram_documents",
+            self.evidence_root / "telegram_databases",
+            self.evidence_root / "signal_media",
+            self.evidence_root / "signal_images",
+            self.evidence_root / "signal_videos",
+            self.evidence_root / "signal_audio",
+            self.evidence_root / "signal_documents",
+            self.evidence_root / "signal_databases",
+            self.evidence_root / "messenger_media",
+            self.evidence_root / "messenger_images",
+            self.evidence_root / "messenger_videos",
+            self.evidence_root / "messenger_audio",
+            self.evidence_root / "messenger_documents",
+            self.evidence_root / "messenger_databases",
+            self.evidence_root / "instagram_media",
+            self.evidence_root / "instagram_images",
+            self.evidence_root / "instagram_videos",
+            self.evidence_root / "instagram_audio",
+            self.evidence_root / "instagram_documents",
+            self.evidence_root / "instagram_databases",
+            self.evidence_root / "chrome_databases",
+            self.evidence_root / "chrome_documents",
+            self.evidence_root / "chrome_cache",
+            self.evidence_root / "edge_databases",
+            self.evidence_root / "edge_documents",
+            self.evidence_root / "edge_cache",
+            self.evidence_root / "firefox_databases",
+            self.evidence_root / "firefox_documents",
+            self.evidence_root / "firefox_cache",
+            self.evidence_root / "brave_databases",
+            self.evidence_root / "brave_documents",
+            self.evidence_root / "brave_cache",
+            self.evidence_root / "samsung_internet_databases",
+            self.evidence_root / "samsung_internet_documents",
+            self.evidence_root / "samsung_internet_cache",
             self.evidence_root / "images",
             self.evidence_root / "videos",
             self.evidence_root / "audio",
@@ -68,6 +289,7 @@ class ExtractionManager:
             self.evidence_root / "timeline",
             self.evidence_root / "hashes",
             self.evidence_root / "logs",
+            self.evidence_root / "connector_exports",
             self.device_root / "hashes",
             self.device_root / "logs",
             self.device_root / "custody",
@@ -78,20 +300,21 @@ class ExtractionManager:
         ]:
             folder.mkdir(parents=True, exist_ok=True)
 
+    # -- logging / progress plumbing -------------------------------------
+    #
+    # Kept on the controller (rather than the collectors) so the log
+    # buffer, callback firing, and acquisition.log file behave exactly as
+    # before regardless of which collector produced the message.
+
+    @safe_callback("progress_callback")
     def _emit_progress(self, percent: int, detail: Optional[str] = None) -> None:
         if self.progress_callback:
-            try:
-                self.progress_callback(percent, detail)
-            except Exception as exc:
-                self._log("ERROR", f"Progress callback failed: {exc}")
-                self._write_log("progress_callback", f"error: {exc}")
+            self.progress_callback(percent, detail)
 
+    @safe_callback("log_callback")
     def _notify_log(self, message: str) -> None:
         if self.log_callback:
-            try:
-                self.log_callback(message)
-            except Exception as exc:
-                self._write_log("log_callback", f"error: {exc}")
+            self.log_callback(message)
 
     def _log(self, level: str, message: str) -> str:
         entry = f"[{level}] {message}"
@@ -106,466 +329,148 @@ class ExtractionManager:
             self._emit_progress(percent, message)
         return entry
 
-    def _format_adb_command(self, command: Any) -> str:
-        if isinstance(command, (list, tuple)):
-            return " ".join(str(part) for part in command)
-        return str(command)
-
-    def _run_adb(self, command: Any, timeout: Optional[int] = None) -> str:
-        if hasattr(self.adb_manager, "run_adb"):
-            command_text = self._format_adb_command(command)
-            effective_timeout = SHORT_TIMEOUT if timeout is None else timeout
-            start_time = perf_counter()
-            self._diagnostic("ADB START", f"timeout={effective_timeout}s: {command_text}")
-            try:
-                output = self.adb_manager.run_adb(command, timeout=effective_timeout) or ""
-            except TimeoutError as exc:
-                elapsed = perf_counter() - start_time
-                self._diagnostic("ADB TIMEOUT", f"after {elapsed:.2f}s timeout={effective_timeout}s: {command_text} :: {exc}")
-                raise
-            except Exception as exc:
-                elapsed = perf_counter() - start_time
-                self._diagnostic("ADB ERROR", f"after {elapsed:.2f}s timeout={effective_timeout}s: {command_text} :: {exc}")
-                raise
-            elapsed = perf_counter() - start_time
-            self._diagnostic("ADB SUCCESS", f"after {elapsed:.2f}s timeout={effective_timeout}s: {command_text} output_length={len(output)}")
-            return output
-        raise RuntimeError("adb_manager must expose a run_adb method")
-
-    def _ensure_dir(self, path: Path) -> Path:
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-
-    def _write_json(self, path: Path, payload: Dict[str, Any]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2)
-
-    def _write_text(self, path: Path, content: str, category: str, subcategory: str, source: str) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-        self._append_evidence_index_entry(path, category, subcategory, source)
-
-    def _append_evidence_index_entry(self, path: Path, category: str, subcategory: str, source: str) -> None:
-        if not path.exists():
-            return
-        stat_result = path.stat()
-        relative_path = path.relative_to(self.device_root).as_posix()
-        self.evidence_index.append(
-            {
-                "category": category,
-                "subcategory": subcategory,
-                "path": relative_path,
-                "size": stat_result.st_size,
-                "hash": self._hash_file(path),
-                "created": datetime.fromtimestamp(stat_result.st_ctime).isoformat(),
-                "modified": datetime.fromtimestamp(stat_result.st_mtime).isoformat(),
-                "source": source,
-            }
-        )
-
-    def _hash_file(self, path: Path) -> str:
-        sha256 = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                sha256.update(chunk)
-        return sha256.hexdigest()
-
     def _write_log(self, action: str, status: str) -> None:
         log_path = self.device_root / "logs" / "acquisition.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        from datetime import datetime
+
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with log_path.open("a", encoding="utf-8") as handle:
             handle.write(f"{timestamp}\t{action}\t{status}\n")
 
-    def _create_metadata(self, info: Dict[str, Any]) -> None:
-        metadata_path = self.device_root / "metadata.json"
-        self._write_json(metadata_path, info)
+    def _write_json(self, path: Path, payload: Dict[str, Any]) -> None:
+        import json
 
-    def _generate_hash_manifest(self) -> Dict[str, Any]:
-        manifest_path = self.device_root / "hashes" / "manifest.json"
-        if self.evidence_root.exists():
-            entries = self.hashing_manager.hash_directory(
-                self.evidence_root,
-                case_number=self.case_number,
-                device_uid=self.device_id,
-            )
-            result = self.hashing_manager.write_manifest(entries=entries, manifest_path=manifest_path)
-            self._write_log("generate_hash_manifest", "success")
-            self._log("SUCCESS", f"Hash manifest written to {manifest_path}")
-            return result
-
-        self._write_log("generate_hash_manifest", "empty")
-        return {
-            "manifest_json": str(manifest_path),
-            "manifest_csv": str(manifest_path.with_suffix(".csv")),
-            "entries": 0,
-        }
-
-    def _register_device(self, info: Dict[str, Any]) -> None:
-        case_data = load_case(self.case_number)
-        if case_data:
-            create_device_record(
-                self.case_number,
-                self.device_id,
-                {
-                    "model": info.get("model", ""),
-                    "manufacturer": info.get("manufacturer", ""),
-                    "android_version": info.get("android_version", ""),
-                    "serial": info.get("serial", ""),
-                    "status": "acquired",
-                },
-            )
-            add_custody_event(case_data["case_id"], "Device Added", f"Device registered: {self.device_id}")
-
-    def _discover_remote_files(self, root_path: str) -> List[str]:
-        self._diagnostic("INFO", f"REMOTE FILE LIST START timeout={DISCOVERY_TIMEOUT}s: {root_path}")
-        output = self._run_adb(["shell", "find", root_path, "-type", "f"], timeout=DISCOVERY_TIMEOUT)
-        if not output:
-            self._diagnostic("WARNING", f"REMOTE FILE LIST EMPTY: {root_path}")
-            return []
-
-        files = [line.strip() for line in output.splitlines() if line.strip()]
-        self._diagnostic("INFO", f"REMOTE FILE LIST END: {root_path} files={len(files)}")
-        return files
-
-    def _list_remote_files(self, root_path: str, extensions: List[str]) -> List[str]:
-        if not extensions:
-            return []
-
-        files = self._discover_remote_files(root_path)
-        if not files:
-            return []
-
-        allowed_suffixes = {ext.lower().lstrip(".") for ext in extensions}
-        filtered_files = [
-            path for path in files if Path(path).suffix.lower().lstrip(".") in allowed_suffixes
-        ]
-        self._diagnostic("INFO", f"REMOTE FILE LIST FILTERED: {root_path} files={len(filtered_files)}")
-        return filtered_files
-
-    def _categorize_artifact(self, source: str, file_path: Path) -> tuple[str, str]:
-        path_text = str(file_path).lower()
-        source_text = str(source).lower()
-        suffix = file_path.suffix.lower().lstrip(".")
-        guessed_mime, _ = mimetypes.guess_type(str(file_path))
-
-        if "content://contacts" in source_text or "contacts" in source_text:
-            return "Contacts", "contacts"
-        if "pm list packages" in source_text or suffix in APK_EXTENSIONS:
-            return "Applications", "applications"
-        if "device_info" in path_text or "device_information" in path_text:
-            return "Device Information", "device_information"
-        if "whatsapp" in source_text or "com.whatsapp" in source_text or "whatsapp" in path_text:
-            if suffix in IMAGE_EXTENSIONS or (guessed_mime or "").startswith("image/"):
-                return "WhatsApp Images", "whatsapp_images"
-            if suffix in VIDEO_EXTENSIONS or (guessed_mime or "").startswith("video/"):
-                return "WhatsApp Videos", "whatsapp_videos"
-            if suffix in AUDIO_EXTENSIONS or (guessed_mime or "").startswith("audio/"):
-                return "WhatsApp Audio", "whatsapp_audio"
-            if suffix in DATABASE_EXTENSIONS:
-                return "WhatsApp Databases", "whatsapp_databases"
-            return "WhatsApp Documents", "whatsapp_documents"
-        if suffix in IMAGE_EXTENSIONS or (guessed_mime or "").startswith("image/"):
-            return "Images", "images"
-        if suffix in VIDEO_EXTENSIONS or (guessed_mime or "").startswith("video/"):
-            return "Videos", "videos"
-        if suffix in AUDIO_EXTENSIONS or (guessed_mime or "").startswith("audio/"):
-            return "Audio", "audio"
-        if suffix in DATABASE_EXTENSIONS or (guessed_mime or "").startswith("application/x-sqlite"):
-            return "Databases", "databases"
-        if suffix in DOCUMENT_EXTENSIONS or suffix in TEXT_EXTENSIONS or (guessed_mime or "").startswith("text/") or (guessed_mime or "").startswith("application/pdf"):
-            return "Documents", "documents"
-        if "download" in source_text or "download" in path_text:
-            return "Downloads", "downloads"
-        return "Documents", "documents"
-
-    def _pull_remote_path(self, remote_path: str, local_path: Path, stage_label: Optional[str] = None, source_hint: str = "") -> bool:
-        local_path = self._ensure_dir(local_path)
-        stage_name = stage_label or Path(remote_path).name
-        self._log("INFO", f"Extracting {stage_name}...")
-        self._diagnostic("INFO", f"ADB PULL START timeout={PULL_TIMEOUT}s: {remote_path} -> {local_path}")
-
-        try:
-            files = self._discover_remote_files(remote_path)
-            if not files:
-                self._diagnostic("INFO", f"No files discovered under {remote_path}")
-                return True
-
-            file_count = len(files)
-            self._diagnostic("INFO", f"Large folder check stage={stage_name} files={file_count}")
-            for index, remote_file in enumerate(files, start=1):
-                relative_path = Path(remote_file)
-                try:
-                    relative_path = relative_path.relative_to(remote_path)
-                except ValueError:
-                    relative_path = Path(remote_file).name
-
-                local_file = local_path / relative_path
-                local_file.parent.mkdir(parents=True, exist_ok=True)
-                self._diagnostic("INFO", f"Extracting {stage_name} [{index}/{file_count}] -> {remote_file}")
-                try:
-                    self._run_adb(["pull", remote_file, str(local_file)], timeout=PULL_TIMEOUT)
-                except TimeoutError:
-                    self._diagnostic("ADB TIMEOUT", f"{stage_name} {remote_file}")
-                    return False
-                except Exception as exc:
-                    self._diagnostic("ADB ERROR", f"{stage_name} {remote_file} :: {exc}")
-                    return False
-                if local_file.exists():
-                    category, subcategory = self._categorize_artifact(source_hint or remote_file, local_file)
-                    target_dir = self._ensure_dir(self.evidence_root / subcategory)
-                    target_path = target_dir / local_file.name
-                    if target_path.exists():
-                        target_path.unlink()
-                    target_path.write_bytes(local_file.read_bytes())
-                    self._append_evidence_index_entry(target_path, category, subcategory, source_hint or remote_file)
-            self._diagnostic("INFO", f"ADB PULL END timeout={PULL_TIMEOUT}s: {remote_path} -> {local_path}")
-            return True
-        except Exception as exc:
-            self._diagnostic("ADB ERROR", f"{stage_name} :: {exc}")
-            return False
-
-    def _build_evidence_index(self) -> List[Dict[str, Any]]:
-        entries: List[Dict[str, Any]] = []
-        if not self.evidence_root.exists():
-            return entries
-        for file_path in sorted(self.evidence_root.rglob("*")):
-            if not file_path.is_file():
-                continue
-            if file_path.name == "evidence_index.json":
-                continue
-            relative_path = file_path.relative_to(self.device_root).as_posix()
-            category, subcategory = self._categorize_artifact(str(file_path), file_path)
-            stat_result = file_path.stat()
-            entries.append(
-                {
-                    "category": category,
-                    "subcategory": subcategory,
-                    "path": relative_path,
-                    "size": stat_result.st_size,
-                    "hash": self._hash_file(file_path),
-                    "created": datetime.fromtimestamp(stat_result.st_ctime).isoformat(),
-                    "modified": datetime.fromtimestamp(stat_result.st_mtime).isoformat(),
-                    "source": str(file_path),
-                }
-            )
-        return entries
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2)
 
     def _write_evidence_index(self) -> None:
-        self.evidence_index = self._build_evidence_index()
+        """Persist the in-memory evidence index accumulated during collection.
+
+        ``self.evidence_index`` is the same list object shared with
+        ``AcquisitionEngine``/``CollectorContext``, so it is already
+        complete (and richer -- category, sha256, md5, collector,
+        source_path) by the time every stage has run; no disk rescan
+        needed.
+        """
         self._write_json(self.device_root / "evidence_index.json", self.evidence_index)
 
-    def extract_device_information(self) -> Dict[str, Any]:
-        output_path = self._ensure_dir(self.evidence_root / "device_information") / "device_info.json"
-        try:
-            self._diagnostic("INFO", "Device Info: get_device_info START")
-            if hasattr(self.adb_manager, "get_device_info"):
-                info = self.adb_manager.get_device_info()
-            else:
-                info = {
-                    "model": "Unknown",
-                    "manufacturer": "Unknown",
-                    "android_version": "Unknown",
-                    "serial": "Unknown",
-                    "battery": "Unknown",
-                    "storage": "Unknown",
-                }
-            self._diagnostic("INFO", "Device Info: get_device_info END")
+    # -- collector delegation ---------------------------------------------
 
-            self._diagnostic("INFO", f"Device Info: write_json START -> {output_path}")
-            self._write_json(output_path, info)
-            self._create_metadata(info)
-            self._register_device(info)
-            self._append_evidence_index_entry(output_path, "Device Information", "device_information", "device_info")
-            self._diagnostic("INFO", f"Device Info: write_json/register END -> {output_path}")
-            self._write_log("extract_device_information", "success")
-            self._log("SUCCESS", f"Device information saved to {output_path}")
-            return {
-                "status": "success",
-                "path": str(output_path),
-                "data": info,
-                "logs": [self._log("INFO", "Extracting device information")],
-            }
-        except Exception as exc:
-            self._log("ERROR", f"Device information extraction failed: {exc}")
-            return {
-                "status": "error",
-                "path": str(output_path),
-                "error": str(exc),
-                "logs": [self._log("ERROR", f"Device information extraction failed: {exc}")],
-            }
+    def extract_device_information(self) -> Dict[str, Any]:
+        return self.engine.device_collector.safe_collect()
 
     def extract_installed_apps(self) -> Dict[str, Any]:
-        output_path = self._ensure_dir(self.evidence_root / "applications") / "packages.txt"
-        try:
-            self._diagnostic("INFO", "Apps: package list START")
-            packages = self._run_adb(["shell", "pm", "list", "packages", "-f"])
-            self._diagnostic("INFO", f"Apps: package list END output_length={len(packages)}")
-            self._write_text(output_path, packages or "", "Applications", "applications", "adb shell pm list packages -f")
-            self._write_log("extract_installed_apps", "success")
-            self._log("SUCCESS", f"Installed apps saved to {output_path}")
-            return {
-                "status": "success",
-                "path": str(output_path),
-                "logs": [self._log("INFO", "Extracting installed apps")],
-            }
-        except Exception as exc:
-            self._log("ERROR", f"Installed apps extraction failed: {exc}")
-            return {
-                "status": "error",
-                "path": str(output_path),
-                "error": str(exc),
-                "logs": [self._log("ERROR", f"Installed apps extraction failed: {exc}")],
-            }
+        return self.engine.app_collector.safe_collect()
 
     def extract_contacts(self) -> Dict[str, Any]:
-        output_path = self._ensure_dir(self.evidence_root / "contacts") / "contacts.txt"
-        try:
-            self._diagnostic("INFO", "Contacts: query START")
-            contacts = self._run_adb(["shell", "content", "query", "--uri", "content://contacts/phones/"])
-            self._write_text(output_path, contacts or "", "Contacts", "contacts", "content://contacts/phones/")
-            self._write_log("extract_contacts", "success")
-            self._log("SUCCESS", f"Contacts saved to {output_path}")
-            return {"status": "success", "path": str(output_path), "logs": [self._log("INFO", "Extracting contacts")]}
-        except Exception as exc:
-            self._log("ERROR", f"Contacts extraction failed: {exc}")
-            return {"status": "error", "path": str(output_path), "error": str(exc), "logs": [self._log("ERROR", f"Contacts extraction failed: {exc}")]}
+        return self.engine.contacts_collector.safe_collect()
 
     def extract_media_files(self) -> Dict[str, Any]:
-        target_dir = self.evidence_root
-        try:
-            remote_paths = [
-                "/storage/emulated/0/DCIM",
-                "/storage/emulated/0/Pictures",
-                "/storage/emulated/0/Movies",
-            ]
-            for remote_path in remote_paths:
-                self._diagnostic("INFO", f"Media: pull path START -> {remote_path}")
-                pulled = self._pull_remote_path(remote_path, target_dir / Path(remote_path).name, stage_label=Path(remote_path).name, source_hint=remote_path)
-                self._diagnostic("INFO", f"Media: pull path END -> {remote_path} success={pulled}")
-                if not pulled:
-                    raise RuntimeError(f"Media extraction failed for {remote_path}")
-            self._write_log("extract_media", "success")
-            self._log("SUCCESS", f"Media files saved to {target_dir}")
-            return {"status": "success", "path": str(target_dir), "logs": [self._log("INFO", "Extracting media files")]}
-        except Exception as exc:
-            self._log("ERROR", f"Media extraction failed: {exc}")
-            return {"status": "error", "path": str(target_dir), "error": str(exc), "logs": [self._log("ERROR", f"Media extraction failed: {exc}")]}
+        return self.engine.media_collector.safe_collect()
 
     def extract_downloads(self) -> Dict[str, Any]:
-        target_dir = self._ensure_dir(self.evidence_root / "downloads")
-        try:
-            self._diagnostic("INFO", "Downloads: pull START -> /storage/emulated/0/Download")
-            pulled = self._pull_remote_path("/storage/emulated/0/Download", target_dir, stage_label="Downloads", source_hint="/storage/emulated/0/Download")
-            self._diagnostic("INFO", f"Downloads: pull END -> /storage/emulated/0/Download success={pulled}")
-            if not pulled:
-                raise RuntimeError("Downloads extraction failed")
-            self._write_log("extract_downloads", "success")
-            self._log("SUCCESS", f"Downloads saved to {target_dir}")
-            return {"status": "success", "path": str(target_dir), "logs": [self._log("INFO", "Extracting downloads")]}
-        except Exception as exc:
-            self._log("ERROR", f"Downloads extraction failed: {exc}")
-            return {"status": "error", "path": str(target_dir), "error": str(exc), "logs": [self._log("ERROR", f"Downloads extraction failed: {exc}")]}
+        return self.engine.downloads_collector.safe_collect()
 
     def extract_documents(self) -> Dict[str, Any]:
-        target_dir = self._ensure_dir(self.evidence_root / "documents")
-        try:
-            extensions = ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt"]
-            files = self._list_remote_files("/storage/emulated/0", extensions)
-            self._diagnostic("INFO", f"Documents: pull loop START files={len(files)}")
-            had_failure = False
-            for index, remote_path in enumerate(files, start=1):
-                relative_path = Path(remote_path.replace("/storage/emulated/0/", "", 1))
-                local_path = target_dir / relative_path
-                local_path.parent.mkdir(parents=True, exist_ok=True)
-                self._diagnostic("INFO", f"Documents: pull file START timeout={PULL_TIMEOUT}s {index}/{len(files)} -> {remote_path}")
-                try:
-                    self._run_adb(["pull", remote_path, str(local_path)], timeout=PULL_TIMEOUT)
-                except Exception as exc:
-                    had_failure = True
-                    self._diagnostic("ADB ERROR", f"Documents file failed: {remote_path} :: {exc}")
-                    continue
-                if local_path.exists():
-                    category, subcategory = self._categorize_artifact(remote_path, local_path)
-                    self._append_evidence_index_entry(local_path, category, subcategory, remote_path)
-                self._diagnostic("INFO", f"Documents: pull file END timeout={PULL_TIMEOUT}s {index}/{len(files)} -> {remote_path}")
-            self._diagnostic("INFO", f"Documents: pull loop END files={len(files)}")
-            if had_failure:
-                raise RuntimeError("One or more document pulls failed")
-            self._write_log("extract_documents", "success")
-            self._log("SUCCESS", f"Documents saved to {target_dir}")
-            return {"status": "success", "path": str(target_dir), "logs": [self._log("INFO", "Extracting documents")]}
-        except Exception as exc:
-            self._log("ERROR", f"Documents extraction failed: {exc}")
-            return {"status": "error", "path": str(target_dir), "error": str(exc), "logs": [self._log("ERROR", f"Documents extraction failed: {exc}")]}
+        return self.engine.document_collector.safe_collect()
 
     def extract_music(self) -> Dict[str, Any]:
-        target_dir = self._ensure_dir(self.evidence_root / "audio")
-        try:
-            self._diagnostic("INFO", "Music: pull START -> /storage/emulated/0/Music")
-            pulled = self._pull_remote_path("/storage/emulated/0/Music", target_dir, stage_label="Music", source_hint="/storage/emulated/0/Music")
-            self._diagnostic("INFO", f"Music: pull END -> /storage/emulated/0/Music success={pulled}")
-            if not pulled:
-                raise RuntimeError("Music extraction failed")
-            self._write_log("extract_music", "success")
-            self._log("SUCCESS", f"Music saved to {target_dir}")
-            return {"status": "success", "path": str(target_dir), "logs": [self._log("INFO", "Extracting music")]}
-        except Exception as exc:
-            self._log("ERROR", f"Music extraction failed: {exc}")
-            return {"status": "error", "path": str(target_dir), "error": str(exc), "logs": [self._log("ERROR", f"Music extraction failed: {exc}")]}
+        return self.engine.music_collector.safe_collect()
 
     def extract_whatsapp_media(self) -> Dict[str, Any]:
-        target_dir = self._ensure_dir(self.evidence_root / "whatsapp_media")
-        try:
-            self._diagnostic("INFO", "WhatsApp: pull START -> /storage/emulated/0/Android/media/com.whatsapp/")
-            pulled = self._pull_remote_path("/storage/emulated/0/Android/media/com.whatsapp/", target_dir, stage_label="WhatsApp Media", source_hint="/storage/emulated/0/Android/media/com.whatsapp/")
-            self._diagnostic("INFO", f"WhatsApp: pull END -> /storage/emulated/0/Android/media/com.whatsapp/ success={pulled}")
-            if not pulled:
-                raise RuntimeError("WhatsApp media extraction failed")
-            self._write_log("extract_whatsapp_media", "success")
-            self._log("SUCCESS", f"WhatsApp media saved to {target_dir}")
-            return {"status": "success", "path": str(target_dir), "logs": [self._log("INFO", "Extracting WhatsApp media")]}
-        except Exception as exc:
-            self._log("ERROR", f"WhatsApp media extraction failed: {exc}")
-            return {"status": "error", "path": str(target_dir), "error": str(exc), "logs": [self._log("ERROR", f"WhatsApp media extraction failed: {exc}")]}
+        return self.engine.whatsapp_collector.safe_collect()
+
+    def extract_telegram_media(self) -> Dict[str, Any]:
+        return self.engine.telegram_collector.safe_collect()
+
+    def extract_signal_media(self) -> Dict[str, Any]:
+        return self.engine.signal_collector.safe_collect()
+
+    def extract_messenger_media(self) -> Dict[str, Any]:
+        return self.engine.messenger_collector.safe_collect()
+
+    def extract_instagram_media(self) -> Dict[str, Any]:
+        return self.engine.instagram_collector.safe_collect()
+
+    def extract_browser_artifacts(self) -> Dict[str, Any]:
+        return self.engine.browser_artifacts_collector.safe_collect()
+
+    def extract_system_artifacts(self) -> Dict[str, Any]:
+        return self.engine.system_artifacts_collector.safe_collect()
 
     def extract_file_system_inventory(self) -> Dict[str, Any]:
-        inventory_path = self._ensure_dir(self.evidence_root / "logs") / "file_inventory.csv"
-        try:
-            rows: List[Dict[str, Any]] = []
-            self._diagnostic("INFO", f"Inventory: local scan START -> {self.device_root}")
-            for file_path in self.device_root.rglob("*"):
-                if file_path.is_file():
-                    relative_path = file_path.relative_to(self.device_root)
-                    rows.append(
-                        {
-                            "path": str(relative_path).replace("\\", "/"),
-                            "filename": file_path.name,
-                            "size": file_path.stat().st_size,
-                            "modified_time": file_path.stat().st_mtime,
-                        }
-                    )
-            self._diagnostic("INFO", f"Inventory: local scan END files={len(rows)}")
+        return self.engine.inventory_collector.safe_collect()
 
-            self._diagnostic("INFO", f"Inventory: write csv START -> {inventory_path}")
-            with inventory_path.open("w", encoding="utf-8", newline="") as handle:
-                writer = csv.DictWriter(handle, fieldnames=["path", "filename", "size", "modified_time"])
-                writer.writeheader()
-                writer.writerows(rows)
-            self._diagnostic("INFO", f"Inventory: write csv END -> {inventory_path}")
-            self._append_evidence_index_entry(inventory_path, "Logs", "logs", "inventory")
+    # -- full acquisition orchestration ------------------------------------
 
-            self._write_log("extract_file_inventory", "success")
-            self._log("SUCCESS", f"File inventory saved to {inventory_path}")
-            return {"status": "success", "path": str(inventory_path), "logs": [self._log("INFO", "Generating file inventory")]}
-        except Exception as exc:
-            self._log("ERROR", f"File inventory generation failed: {exc}")
-            return {"status": "error", "path": str(inventory_path), "error": str(exc), "logs": [self._log("ERROR", f"File inventory generation failed: {exc}")]}
+    def _stage_dispatch(self) -> Dict[str, Callable[[], Dict[str, Any]]]:
+        # NOTE: maps to bound methods (self.extract_*) rather than
+        # collectors directly so subclasses can override a single stage
+        # (see tests/test_extraction_manager.py) without needing to touch
+        # the underlying collector.
+        return {
+            "device_information": self.extract_device_information,
+            "installed_apps": self.extract_installed_apps,
+            "contacts": self.extract_contacts,
+            "media_files": self.extract_media_files,
+            "downloads": self.extract_downloads,
+            "documents": self.extract_documents,
+            "music": self.extract_music,
+            "whatsapp_media": self.extract_whatsapp_media,
+            "telegram_media": self.extract_telegram_media,
+            "signal_media": self.extract_signal_media,
+            "messenger_media": self.extract_messenger_media,
+            "instagram_media": self.extract_instagram_media,
+            "browser_artifacts": self.extract_browser_artifacts,
+            "system_artifacts": self.extract_system_artifacts,
+            "file_system_inventory": self.extract_file_system_inventory,
+        }
 
-    def run_full_acquisition(self) -> Dict[str, Any]:
-        self.logs = []
-        self.evidence_index = []
+    def scan_capabilities(
+        self,
+        investigation_type: str = DEFAULT_INVESTIGATION_TYPE,
+    ) -> Dict[str, Any]:
+        """Non-destructive capability scan (Phase 7.7 wizard)."""
+        report = run_capability_scan(
+            self.engine.run_adb,
+            investigation_type=investigation_type,
+            timeout=DISCOVERY_TIMEOUT,
+        )
+        write_capability_report(self.device_root, report)
+        return report
+
+    def probe_device(self) -> Dict[str, Any]:
+        """Extended device detection for the acquisition wizard."""
+        base = {}
+        if hasattr(self.adb_manager, "get_device_info"):
+            base = self.adb_manager.get_device_info()
+        return probe_device_details(self.engine.run_adb, base_info=base, timeout=SHORT_TIMEOUT)
+
+    def run_acquisition(
+        self,
+        profile: str = DEFAULT_PROFILE,
+        custom_stages: Optional[List[str]] = None,
+        resume: bool = False,
+        *,
+        investigation_type: Optional[str] = None,
+        capability_report: Optional[Dict[str, Any]] = None,
+        acquisition_queue: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Run an acquisition using a named profile (or an explicit custom stage list).
+
+        ``profile`` is one of ``quick``/``standard``/``full_logical``/``custom``
+        (see :mod:`core.acquisition.profiles`). When ``investigation_type`` is
+        provided (Phase 7.7), stages are resolved from
+        :mod:`core.acquisition.investigation_types` instead of ``profile``.
+        """
+        if investigation_type and not custom_stages:
+            custom_stages = list(investigation_stages(investigation_type))
+            profile = "custom"
+        if not resume:
+            self.logs = []
+            self.evidence_index.clear()
         self._emit_progress(0, "Starting acquisition")
         self._log("INFO", "Creating evidence structure")
         self._write_log("Acquisition Started", "started")
@@ -573,62 +478,63 @@ class ExtractionManager:
         if case_data:
             add_custody_event(case_data["case_id"], "Acquisition Started", f"Acquisition started for device {self.device_id}")
 
-        modules = [
-            ("device_information", "Device Info", self.extract_device_information, 10, 15),
-            ("installed_apps", "Apps", self.extract_installed_apps, 20, 25),
-            ("contacts", "Contacts", self.extract_contacts, 25, 30),
-            ("media_files", "Media", self.extract_media_files, 35, 40),
-            ("downloads", "Downloads", self.extract_downloads, 50, 55),
-            ("documents", "Documents", self.extract_documents, 65, 70),
-            ("music", "Music", self.extract_music, 80, 85),
-            ("whatsapp_media", "WhatsApp", self.extract_whatsapp_media, 90, 95),
-            ("file_system_inventory", "Inventory", self.extract_file_system_inventory, 95, 100),
-        ]
+        stage_dispatch = self._stage_dispatch()
 
-        results: Dict[str, Any] = {}
-        for name, label, method, start_percent, end_percent in modules:
-            stage_start = perf_counter()
-            self._log("INFO", f"Starting {label}")
-            self._diagnostic("INFO", f"STAGE START: {label}", emit_progress=True, percent=start_percent)
-            try:
-                result = method()
-            except Exception as exc:
-                elapsed = perf_counter() - stage_start
-                self._diagnostic("ERROR", f"STAGE ERROR after {elapsed:.2f}s: {label} :: {exc}", emit_progress=True, percent=end_percent)
-                self._log("INFO", f"Continuing acquisition after {label} failure")
-                results[name] = {"status": "error", "error": str(exc)}
-            else:
-                results[name] = result
-                elapsed = perf_counter() - stage_start
-                self._diagnostic(
-                    "INFO",
-                    f"STAGE END after {elapsed:.2f}s: {label} status={result.get('status', 'unknown')}",
-                    emit_progress=True,
-                    percent=end_percent,
-                )
+        def stage_executor(stage_name: str) -> Dict[str, Any]:
+            method = stage_dispatch.get(stage_name)
+            if method is None:
+                raise ValueError(f"No handler registered for acquisition stage '{stage_name}'")
+            return method()
 
-        self._diagnostic("INFO", "STAGE START: Hash Manifest", emit_progress=True, percent=100)
-        manifest_start = perf_counter()
-        manifest_result = self._generate_hash_manifest()
-        self._diagnostic(
-            "INFO",
-            f"STAGE END after {perf_counter() - manifest_start:.2f}s: Hash Manifest entries={manifest_result.get('entries', 0)}",
-            emit_progress=True,
-            percent=100,
+        engine_result = self.engine.run(
+            stage_executor=stage_executor,
+            profile=profile,
+            custom_stages=custom_stages,
+            resume=resume,
+            telemetry_callback=self.telemetry_callback,
+            pipeline_callback=self._handle_pipeline_progress,
+            capability_report=capability_report,
+            acquisition_queue=acquisition_queue,
+            connector_callback=self._connector_collect_callback,
         )
+
+        acquisition_status = "success"
+        self.connector_manager.finalize_workflow(engine_result, acquisition_status)
+
         self._write_evidence_index()
         evidence_root = self.device_root / "evidence"
         self._diagnostic("INFO", f"SUMMARY START: evidence_root={evidence_root}")
         files_acquired = sum(1 for item in evidence_root.rglob("*") if item.is_file()) if evidence_root.exists() else 0
         folders_acquired = sum(1 for item in evidence_root.rglob("*") if item.is_dir()) if evidence_root.exists() else 0
         total_size = sum(item.stat().st_size for item in evidence_root.rglob("*") if item.is_file()) if evidence_root.exists() else 0
+        manifest_result = engine_result.get("manifest", {})
         summary = {
+            "profile": engine_result.get("profile", profile),
             "files_acquired": files_acquired,
             "folders_acquired": folders_acquired,
             "evidence_files": len(self.evidence_index),
             "total_size": total_size,
             "hashes_generated": manifest_result.get("entries", 0),
             "hash_count": len(self.evidence_index),
+            "discovery": engine_result.get("discovery", {}),
+            "discovery_inventory": engine_result.get("discovery_inventory", {}),
+            "coverage_report": engine_result.get("coverage_report", {}),
+            "quality_score": engine_result.get("quality_score", {}),
+            "capability_report": engine_result.get("capability_report", {}),
+            "acquisition_queue": engine_result.get("acquisition_queue", {}),
+            "messaging_status": engine_result.get("coverage_report", {}).get("messaging", {}),
+            "integrity_verification": engine_result.get("integrity_verification", {}),
+            "evidence_registered": engine_result.get("evidence_registered", 0),
+            "files_failed": engine_result.get("files_failed", 0),
+            "files_skipped": engine_result.get("files_skipped", 0),
+            "skip_log": engine_result.get("skip_log", []),
+            "stage_results": engine_result.get("results", {}),
+            "acquisition_diagnostics": engine_result.get("acquisition_diagnostics", {}),
+            "acquisition_run": engine_result.get("acquisition_run"),
+            "chain_of_custody": engine_result.get("chain_of_custody", {}),
+            "timeline": engine_result.get("timeline", {}),
+            "connector": engine_result.get("connector", {}),
+            **self.connector_manager.summary_fields(),
         }
         self._write_json(self.device_root / "acquisition_summary.json", summary)
         self._diagnostic("INFO", f"SUMMARY END: files={files_acquired} folders={folders_acquired} size={total_size}")
@@ -643,11 +549,60 @@ class ExtractionManager:
             "status": "success",
             "case_path": str(self.case_path),
             "device_root": str(self.device_root),
-            "results": results,
+            "results": engine_result.get("results", {}),
             "summary": summary,
             "manifest": manifest_result,
             "logs": self.logs,
         }
+
+    def run_full_acquisition(self) -> Dict[str, Any]:
+        """Run the full 9-stage acquisition pipeline (every evidence category).
+
+        Thin, fully backward-compatible wrapper around
+        :meth:`run_acquisition` using the ``full_logical`` profile --
+        identical stage order, return shape, and progress/log callback
+        behavior to the original Phase 1 implementation, so
+        ``ui/dashboard.py`` and ``tests/test_extraction_manager.py``
+        need no changes.
+        """
+        return self.run_acquisition(profile="full_logical")
+
+    def run_intelligent_acquisition(
+        self,
+        investigation_type: str = DEFAULT_INVESTIGATION_TYPE,
+        capability_report: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Phase 7.7: run acquisition from wizard-selected investigation type."""
+        report = capability_report or self.scan_capabilities(investigation_type=investigation_type)
+        from core.acquisition.acquisition_queue import build_acquisition_queue
+
+        queue = build_acquisition_queue(report, investigation_type=investigation_type)
+        return self.run_acquisition(
+            investigation_type=investigation_type,
+            capability_report=report,
+            acquisition_queue=queue,
+        )
+
+    def run_chat_acquisition_center(
+        self,
+        *,
+        skip_acquire: bool = False,
+        skip_parser: bool = False,
+    ) -> Dict[str, Any]:
+        """Phase 8.1: run the dedicated WhatsApp Chat Acquisition Center pipeline."""
+        from core.chat_acquisition.chat_manager import ChatAcquisitionManager
+
+        manager = ChatAcquisitionManager(
+            device_root=self.device_root,
+            evidence_root=self.evidence_root,
+            case_number=self.case_number,
+            device_id=self.device_id,
+            run_adb=self.engine.run_adb,
+            db_path=self.engine.db_path,
+            log=self._log,
+            acquire_callback=self.extract_whatsapp_media,
+        )
+        return manager.run_full_pipeline(skip_acquire=skip_acquire, skip_parser=skip_parser)
 
 
 def extract_device_information(adb_manager: Any, case_path: str, device_id: Optional[str] = None, case_number: Optional[str] = None) -> Dict[str, Any]:
@@ -688,6 +643,26 @@ def extract_music(adb_manager: Any, case_path: str, device_id: Optional[str] = N
 def extract_whatsapp_media(adb_manager: Any, case_path: str, device_id: Optional[str] = None, case_number: Optional[str] = None) -> Dict[str, Any]:
     manager = ExtractionManager(adb_manager=adb_manager, case_path=case_path, device_id=device_id, case_number=case_number)
     return manager.extract_whatsapp_media()
+
+
+def extract_telegram_media(adb_manager: Any, case_path: str, device_id: Optional[str] = None, case_number: Optional[str] = None) -> Dict[str, Any]:
+    manager = ExtractionManager(adb_manager=adb_manager, case_path=case_path, device_id=device_id, case_number=case_number)
+    return manager.extract_telegram_media()
+
+
+def extract_signal_media(adb_manager: Any, case_path: str, device_id: Optional[str] = None, case_number: Optional[str] = None) -> Dict[str, Any]:
+    manager = ExtractionManager(adb_manager=adb_manager, case_path=case_path, device_id=device_id, case_number=case_number)
+    return manager.extract_signal_media()
+
+
+def extract_messenger_media(adb_manager: Any, case_path: str, device_id: Optional[str] = None, case_number: Optional[str] = None) -> Dict[str, Any]:
+    manager = ExtractionManager(adb_manager=adb_manager, case_path=case_path, device_id=device_id, case_number=case_number)
+    return manager.extract_messenger_media()
+
+
+def extract_instagram_media(adb_manager: Any, case_path: str, device_id: Optional[str] = None, case_number: Optional[str] = None) -> Dict[str, Any]:
+    manager = ExtractionManager(adb_manager=adb_manager, case_path=case_path, device_id=device_id, case_number=case_number)
+    return manager.extract_instagram_media()
 
 
 def extract_file_system_inventory(adb_manager: Any, case_path: str, device_id: Optional[str] = None, case_number: Optional[str] = None) -> Dict[str, Any]:

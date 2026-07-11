@@ -1,0 +1,142 @@
+"""Telegram package and artifact path configuration.
+
+Primary package: ``org.telegram.messenger``. ``org.thunderdog.challegram``
+(Telegram X) is defined here for future support; collectors and parsers
+iterate :func:`iter_active_packages` so enabling Telegram X later is a
+one-line activation change.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, Iterator, List, Tuple
+
+
+@dataclass(frozen=True)
+class TelegramPackageConfig:
+    """One Android package and its on-device layout hints."""
+
+    package_name: str
+    app_key: str
+    display_name: str
+    media_folder_name: str
+    active: bool = True
+
+
+@dataclass(frozen=True)
+class TelegramArtifactTarget:
+    """One discoverable artifact category for a Telegram package."""
+
+    key: str
+    label: str
+    remote_paths: Tuple[str, ...]
+    evidence_subfolder: str
+
+
+TELEGRAM_PACKAGES: Dict[str, TelegramPackageConfig] = {
+    "org.telegram.messenger": TelegramPackageConfig(
+        package_name="org.telegram.messenger",
+        app_key="telegram",
+        display_name="Telegram",
+        media_folder_name="Telegram",
+        active=True,
+    ),
+    "org.thunderdog.challegram": TelegramPackageConfig(
+        package_name="org.thunderdog.challegram",
+        app_key="telegram_x",
+        display_name="Telegram X",
+        media_folder_name="Telegram",
+        active=False,
+    ),
+}
+
+MEDIA_SUBFOLDERS: Tuple[str, ...] = (
+    "Telegram Images",
+    "Telegram Video",
+    "Telegram Documents",
+    "Telegram Audio",
+    "Telegram Voice Messages",
+    "Telegram Animated Gifs",
+    "Telegram Stickers",
+    "Telegram Profile Photos",
+)
+
+DATABASE_FILENAMES: Tuple[str, ...] = (
+    "cache4.db",
+    "maincache.db",
+    "telegram.db",
+)
+
+KNOWN_DATABASE_NAMES: Tuple[str, ...] = ("cache4.db", "maincache.db", "telegram.db")
+
+
+def iter_active_packages() -> Iterator[TelegramPackageConfig]:
+    for config in TELEGRAM_PACKAGES.values():
+        if config.active:
+            yield config
+
+
+def artifact_targets(storage_root: str, package: TelegramPackageConfig) -> List[TelegramArtifactTarget]:
+    """Build best-effort remote artifact targets for one package."""
+    root = storage_root.rstrip("/")
+    pkg = package.package_name
+    media_root = f"{root}/Android/media/{pkg}/{package.media_folder_name}"
+    legacy_media_root = f"{root}/{package.media_folder_name}"
+
+    media_paths: List[str] = [f"{media_root}/{sub}" for sub in MEDIA_SUBFOLDERS]
+    media_paths.extend(f"{legacy_media_root}/{sub}" for sub in MEDIA_SUBFOLDERS)
+
+    return [
+        TelegramArtifactTarget(
+            key=f"{pkg}.media",
+            label=f"{package.display_name} Media",
+            remote_paths=tuple(media_paths),
+            evidence_subfolder="telegram_media",
+        ),
+        TelegramArtifactTarget(
+            key=f"{pkg}.databases",
+            label=f"{package.display_name} Databases",
+            remote_paths=(
+                f"/data/data/{pkg}/files",
+                f"/data/data/{pkg}/databases",
+                f"{media_root}/Databases",
+                f"{legacy_media_root}/Databases",
+            ),
+            evidence_subfolder="telegram_databases",
+        ),
+        TelegramArtifactTarget(
+            key=f"{pkg}.cache",
+            label=f"{package.display_name} Cache",
+            remote_paths=(
+                f"/data/data/{pkg}/cache",
+                f"{media_root}/Cache",
+            ),
+            evidence_subfolder="telegram_documents",
+        ),
+        TelegramArtifactTarget(
+            key=f"{pkg}.preferences",
+            label=f"{package.display_name} Preferences",
+            remote_paths=(f"/data/data/{pkg}/shared_prefs",),
+            evidence_subfolder="telegram_documents",
+        ),
+        TelegramArtifactTarget(
+            key=f"{pkg}.logs",
+            label=f"{package.display_name} Logs",
+            remote_paths=(
+                f"{media_root}/Logs",
+                f"{legacy_media_root}/Logs",
+                f"/data/data/{pkg}/files/logs",
+            ),
+            evidence_subfolder="logs",
+        ),
+        TelegramArtifactTarget(
+            key=f"{pkg}.exports",
+            label=f"{package.display_name} Exports",
+            remote_paths=(
+                f"{root}/Download/Telegram",
+                f"{root}/Documents/Telegram",
+                f"{media_root}/Export",
+            ),
+            evidence_subfolder="telegram_documents",
+        ),
+    ]
