@@ -109,6 +109,10 @@ class ExtractionManager:
     def connector_is_installed(self) -> bool:
         return self.connector_manager.is_installed()
 
+    def check_connector_apk(self) -> Dict[str, Any]:
+        """Fast local check whether the bundled connector APK is present."""
+        return self.connector_manager.check_apk()
+
     def prepare_connector(self, investigator_choice: str) -> Dict[str, Any]:
         """Install or skip the forensic connector during device preparation."""
         return self.connector_manager.prepare_install(investigator_choice)
@@ -222,6 +226,8 @@ class ExtractionManager:
                         current_artifact=progress.current_artifact,
                         elapsed_seconds=progress.elapsed_seconds,
                         transferred_files=progress.files_done,
+                        overall_stage=getattr(progress, "overall_stage", "") or progress.phase,
+                        stage_percent=getattr(progress, "stage_percent", 0),
                     )
                 )
             except Exception:
@@ -496,6 +502,7 @@ class ExtractionManager:
             capability_report=capability_report,
             acquisition_queue=acquisition_queue,
             connector_callback=self._connector_collect_callback,
+            investigation_type=investigation_type,
         )
 
         acquisition_status = "success"

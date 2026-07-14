@@ -26,6 +26,7 @@ from core.acquisition.app_collector import AppCollector
 from core.acquisition.base import DEFAULT_STORAGE_ROOT, BaseCollector, CollectorContext
 from core.acquisition.contacts_collector import ContactsCollector
 from core.acquisition.acquisition_queue import build_acquisition_queue
+from core.acquisition.adb_cache import ADBCache
 from core.acquisition.coverage import build_coverage_report, write_coverage_report
 from core.acquisition.device_collector import DeviceCollector
 from core.acquisition.discovery import discover_storage_root, run_discovery_pass
@@ -39,7 +40,10 @@ from core.acquisition.media_collector import MediaCollector
 from core.acquisition.music_collector import MusicCollector
 from core.acquisition.pipeline import PipelineProgress, PipelineProgressCalculator
 from core.acquisition.profiles import DEFAULT_PROFILE, resolve_stages
+from core.acquisition.progress_engine import ProductionProgressEngine
 from core.acquisition.quality_score import build_quality_score, write_quality_report
+from core.acquisition.scheduler import AcquisitionScheduler
+from core.acquisition.stage_pipeline import ProductionStagePipeline, StageResult
 from core.acquisition.state import STATE_FILENAME, AcquisitionState, completed_relative_paths, load_previous_evidence_index
 from core.acquisition.telemetry import ProgressTelemetry, TelemetryTracker
 from core.acquisition.browser_artifacts_collector import BrowserArtifactsCollector
@@ -117,6 +121,8 @@ class AcquisitionEngine:
         self._evidence_batch: List[Dict[str, Any]] = []
         self._evidence_batch_size = 50
         self._heartbeat_worker: Optional[HeartbeatWorker] = None
+        self._adb_cache: Optional[ADBCache] = None
+        self._production_progress: Optional[ProductionProgressEngine] = None
 
         self.context = CollectorContext(
             adb_manager=adb_manager,
@@ -181,12 +187,12 @@ class AcquisitionEngine:
         return str(command)
 
     def run_adb(self, command: Any, timeout: Optional[int] = None) -> str:
-        """Execute an adb command with START/SUCCESS/ERROR/TIMEOUT diagnostics.
+        """Execute an adb command with START/SUCCESS/ERROR/TIMEOUT diagnostics."""
+        if self._adb_cache is not None:
+            return self._adb_cache.run(command, timeout=timeout)
+        return self._run_adb_impl(command, timeout=timeout)
 
-        All collectors call adb exclusively through this method so every
-        command is uniformly logged and structured ``ADBError`` subclasses
-        propagate to the caller instead of failing silently.
-        """
+    def _run_adb_impl(self, command: Any, timeout: Optional[int] = None) -> str:
         if not hasattr(self.adb_manager, "run_adb"):
             raise RuntimeError("adb_manager must expose a run_adb method")
 
@@ -308,11 +314,44 @@ class AcquisitionEngine:
     def _emit_pipeline(self, phase: str, message: str, *, fraction: float = 0.0, **kwargs: Any) -> None:
         if self._pipeline_callback is None:
             return
+        overall_stage = kwargs.pop("overall_stage", None)
+        stage_percent = kwargs.pop("stage_percent", None)
+        if self._production_progress is not None:
+            self._production_progress.set_stage(phase, fraction=fraction)
+            overall_stage = overall_stage or self._production_progress._current_stage
+            stage_percent = stage_percent if stage_percent is not None else self._production_progress.stage_percent()
         progress = self._pipeline_calculator.build(phase, message, fraction=fraction, **kwargs)
+        if self._production_progress is not None:
+            progress = PipelineProgress(
+                phase=progress.phase,
+                percent=self._production_progress.percent(),
+                message=message,
+                files_done=progress.files_done,
+                files_total=progress.files_total,
+                bytes_done=progress.bytes_done,
+                bytes_total=progress.bytes_total,
+                folders_discovered=progress.folders_discovered,
+                speed_bytes_per_sec=progress.speed_bytes_per_sec,
+                eta_seconds=progress.eta_seconds,
+                current_collector=kwargs.get("current_collector", progress.current_collector),
+                current_file=kwargs.get("current_file", progress.current_file),
+                current_stage=kwargs.get("current_stage", progress.current_stage),
+                current_application=kwargs.get("current_application", progress.current_application),
+                current_artifact=kwargs.get("current_artifact", progress.current_artifact),
+                elapsed_seconds=kwargs.get("elapsed_seconds", progress.elapsed_seconds),
+                stage_percent=stage_percent or 0,
+                overall_stage=overall_stage or "",
+            )
         try:
             self._pipeline_callback(progress)
         except Exception:
             pass
+
+    def _emit_production_progress(self, *, stage: str, fraction: float = 0.0, message: str = "", **kwargs: Any) -> None:
+        if self._production_progress is None:
+            return
+        self._production_progress.set_stage(stage, fraction=fraction)
+        self._emit_pipeline(stage, message or stage.replace("_", " ").title(), fraction=fraction, **kwargs)
 
     def _flush_evidence_batch(self) -> None:
         if not self._evidence_batch:
@@ -417,10 +456,24 @@ class AcquisitionEngine:
         capability_report: Optional[Dict[str, Any]] = None,
         acquisition_queue: Optional[Dict[str, Any]] = None,
         connector_callback: Optional[Callable[[], Dict[str, Any]]] = None,
+        investigation_type: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Run Acquisition Engine 3.0: detect, discover, acquire, verify, timeline, trails."""
-        stages = resolve_stages(profile, custom_stages=custom_stages)
+        """Run Production Acquisition Engine (Phase 8.3 staged pipeline)."""
+        self._adb_cache = ADBCache(self._run_adb_impl)
+        self._production_progress = ProductionProgressEngine()
+        schedule = AcquisitionScheduler(investigation_type=investigation_type, profile=profile).build(
+            custom_stages=custom_stages,
+        )
+        stages = resolve_stages(profile, custom_stages=schedule.enabled_stage_names or custom_stages)
         stage_names = [stage.name for stage in stages]
+
+        production_pipeline = ProductionStagePipeline(
+            device_root=self.device_root,
+            emit_progress=lambda **kwargs: self._emit_production_progress(**kwargs),
+            log=self._log,
+            diagnostic=self._diagnostic,
+        )
+        self._write_json(self.device_root / "acquisition_schedule.json", schedule.as_dict())
 
         self._files_failed = 0
         self._files_skipped = 0
@@ -459,6 +512,18 @@ class AcquisitionEngine:
         self._current_acquisition_id = self._start_or_resume_acquisition_run(profile, resume).get("acquisition_id")
         runtime_context.update(acquisition_id=self._current_acquisition_id)
 
+        production_pipeline.run_stage(
+            "case_preparation",
+            lambda: {
+                "status": "success",
+                "case_number": self.case_number,
+                "device_root": str(self.device_root),
+                "evidence_root": str(self.evidence_root),
+            },
+            state,
+            resume=resume,
+        )
+
         acquisition_watchdog.stage_start("Discovery", detail="Device detection and storage scan")
 
         self._emit_pipeline("read_device_information", "Reading device information", fraction=0.0)
@@ -484,9 +549,26 @@ class AcquisitionEngine:
         self._diagnostic("INFO", f"Storage root resolved: {storage_root}")
         self._emit_pipeline("discover_storage", f"Storage root: {storage_root}", fraction=1.0)
 
+        def _device_validation() -> Dict[str, Any]:
+            from core.acquisition.device_probe import probe_device_details
+
+            details = probe_device_details(self.run_adb, timeout=self.short_timeout)
+            if self._adb_cache is not None:
+                self._adb_cache.load_installed_packages(timeout=self.short_timeout)
+                self._adb_cache.snapshot.android_version = str(details.get("android_version", ""))
+                self._adb_cache.snapshot.api_level = str(details.get("api_level", ""))
+                self._adb_cache.snapshot.root_status = str(details.get("root_status", ""))
+                self._adb_cache.snapshot.storage_root = storage_root
+            return {"status": "success", "details": details}
+
+        production_pipeline.run_stage("device_validation", _device_validation, state, resume=resume)
+
         if capability_report:
-            discovery_inventory = capability_report.get("storage_inventory") or {}
             self._write_json(self.device_root / "capability_report.json", capability_report)
+            if capability_report.get("storage_inventory"):
+                discovery_inventory = capability_report.get("storage_inventory") or {}
+            else:
+                discovery_inventory = production_pipeline.lightweight_inventory_from_capability(capability_report)
         else:
             discovery_inventory = None
 
@@ -627,6 +709,35 @@ class AcquisitionEngine:
         telemetry_tracker.folders_discovered = len(discovery_inventory.get("entries") or [])
         self.context.report_file_progress = telemetry_tracker.report_file
 
+        connector_result: Optional[Dict[str, Any]] = None
+        connector_holder: Dict[str, Any] = {}
+
+        def _connector_handler() -> Dict[str, Any]:
+            acquisition_watchdog.stage_start("Connector Acquisition", detail="Forensic connector export")
+            self._log("INFO", "Starting connector acquisition phase")
+            try:
+                result = connector_callback() if connector_callback else {"status": "skipped"}
+                connector_holder["result"] = result
+                status = result.get("status") if isinstance(result, dict) else "unknown"
+                self._diagnostic("INFO", f"Connector acquisition status={status}")
+                acquisition_watchdog.stage_end(
+                    "Connector Acquisition",
+                    detail=str(status),
+                    status="success" if status in {"success", "partial", "skipped"} else "error",
+                )
+                return result if isinstance(result, dict) else {"status": "success"}
+            except Exception as exc:
+                result = {"status": "error", "error": str(exc)}
+                connector_holder["result"] = result
+                self._diagnostic("WARNING", f"Connector acquisition failed: {exc}")
+                self._log("INFO", "Continuing acquisition after connector failure")
+                acquisition_watchdog.stage_end("Connector Acquisition", detail="error", status="error")
+                return result
+
+        if connector_callback is not None:
+            production_pipeline.run_stage("connector", _connector_handler, state, resume=resume)
+            connector_result = connector_holder.get("result")
+
         results: Dict[str, Any] = {}
         try:
             for index, stage in enumerate(stages, start=1):
@@ -705,6 +816,11 @@ class AcquisitionEngine:
                         self._weighted_progress.complete_stage(stage.name)
                 state.save(state_path)
                 self._update_acquisition_progress()
+            production_pipeline.mark_complete(
+                "adb_acquisition",
+                StageResult(name="adb_acquisition", status="success", payload={"collectors": len(results)}),
+                state,
+            )
         finally:
             self._flush_evidence_batch()
             telemetry_tracker.finish()
@@ -712,23 +828,6 @@ class AcquisitionEngine:
             if self._heartbeat_worker is not None:
                 self._heartbeat_worker.stop()
             memory_monitor.stop()
-
-        connector_result: Optional[Dict[str, Any]] = None
-        if connector_callback is not None:
-            acquisition_watchdog.stage_start("Connector Acquisition", detail="Forensic connector export")
-            self._log("INFO", "Starting connector acquisition phase")
-            try:
-                connector_result = connector_callback()
-                self._diagnostic("INFO", f"Connector acquisition status={connector_result.get('status') if isinstance(connector_result, dict) else 'unknown'}")
-            except Exception as exc:
-                connector_result = {"status": "error", "error": str(exc)}
-                self._diagnostic("WARNING", f"Connector acquisition failed: {exc}")
-                self._log("INFO", "Continuing acquisition after connector failure")
-            acquisition_watchdog.stage_end(
-                "Connector Acquisition",
-                detail=str((connector_result or {}).get("status", "unknown")),
-                status="success" if (connector_result or {}).get("status") in {"success", "partial", "skipped"} else "error",
-            )
 
         acquisition_watchdog.stage_start("Hashing", detail="Integrity verification")
         def _verify_progress(done: int, total: int) -> None:
@@ -742,50 +841,96 @@ class AcquisitionEngine:
         acquisition_run = self._finish_acquisition_run(results, finalize_result.get("integrity_verification", {}))
         acquisition_watchdog.stage_end("Evidence Registration")
 
-        runtime_context.update(timeline_status="running")
-        acquisition_watchdog.stage_start("Timeline", detail="Building timeline")
-        self._emit_pipeline("build_timeline", "Building timeline", fraction=0.0)
-        timeline_start = perf_counter()
-        timeline_result = self._build_timeline_after_acquisition()
-        timeline_elapsed = perf_counter() - timeline_start
-        timeline_result["elapsed_seconds"] = round(timeline_elapsed, 3)
-        if self._diagnostics_collector is not None:
-            self._diagnostics_collector.stage_timings["build_timeline"] = round(timeline_elapsed, 3)
-        timeline_events = int(timeline_result.get("new_events") or 0)
-        runtime_context.update(timeline_status="complete")
-        acquisition_watchdog.stage_end("Timeline", detail=f"{timeline_events} events")
-        self._emit_pipeline(
-            "build_timeline",
-            f"Timeline: {timeline_events} events",
-            fraction=1.0,
-            files_done=timeline_events,
-            files_total=max(timeline_events, 1),
-        )
+        if investigation_type == "chat_investigation":
+            from core.acquisition.workflow.chat_investigation_workflow import run_chat_investigation_workflow
 
-        chat_source_intelligence = self._run_chat_source_intelligence()
-        messaging_result = self._parse_messaging_after_acquisition()
-        browser_result = self._parse_browser_after_acquisition()
-        system_result = self._parse_system_after_acquisition()
+            acquisition_watchdog.stage_start("Parser", detail="Chat investigation workflow")
+            self._emit_pipeline("parser", "Chat investigation workflow", fraction=0.0)
+            workflow_start = perf_counter()
+            workflow_result = run_chat_investigation_workflow(
+                self,
+                emit_pipeline=lambda stage, msg, fraction=0.0, **kw: self._emit_pipeline(
+                    stage, msg, fraction=fraction, **kw
+                ),
+            )
+            if self._diagnostics_collector is not None:
+                self._diagnostics_collector.stage_timings["chat_investigation_workflow"] = round(
+                    perf_counter() - workflow_start, 3
+                )
+            acquisition_watchdog.stage_end("Parser")
 
-        runtime_context.update(trail_status="running")
-        acquisition_watchdog.stage_start("Trail", detail="Trail reconstruction")
-        self._emit_pipeline("build_trails", "Trail reconstruction", fraction=0.0)
-        trail_start = perf_counter()
-        trail_result = self._build_trails_after_acquisition()
-        trail_elapsed = perf_counter() - trail_start
-        trail_result["elapsed_seconds"] = round(trail_elapsed, 3)
-        if self._diagnostics_collector is not None:
-            self._diagnostics_collector.stage_timings["build_trails"] = round(trail_elapsed, 3)
-        trails_total = int(trail_result.get("trails_total") or trail_result.get("trails_created") or 0)
-        runtime_context.update(trail_status="complete")
-        acquisition_watchdog.stage_end("Trail", detail=f"{trails_total} trails")
-        self._emit_pipeline(
-            "build_trails",
-            f"Trail reconstruction: {trails_total} trails",
-            fraction=1.0,
-            files_done=trails_total,
-            files_total=max(trails_total, 1),
-        )
+            chat_source_intelligence = workflow_result.get("chat_source_intelligence", {})
+            messaging_result = workflow_result.get("messaging", {})
+            browser_result = workflow_result.get("browser", {})
+            system_result = workflow_result.get("system", {})
+            timeline_result = workflow_result.get("timeline", {})
+            trail_result = workflow_result.get("trails", {})
+
+            timeline_events = int(timeline_result.get("new_events") or 0)
+            runtime_context.update(timeline_status="complete")
+            self._emit_pipeline(
+                "build_timeline",
+                f"Timeline: {timeline_events} events",
+                fraction=1.0,
+                files_done=timeline_events,
+                files_total=max(timeline_events, 1),
+            )
+            trails_total = int(trail_result.get("trails_total") or trail_result.get("trails_created") or 0)
+            runtime_context.update(trail_status="complete")
+            self._emit_pipeline(
+                "build_trails",
+                f"Trail reconstruction: {trails_total} trails",
+                fraction=1.0,
+                files_done=trails_total,
+                files_total=max(trails_total, 1),
+            )
+        else:
+            runtime_context.update(timeline_status="running")
+            acquisition_watchdog.stage_start("Timeline", detail="Building timeline")
+            self._emit_pipeline("build_timeline", "Building timeline", fraction=0.0)
+            timeline_start = perf_counter()
+            timeline_result = self._build_timeline_after_acquisition()
+            timeline_elapsed = perf_counter() - timeline_start
+            timeline_result["elapsed_seconds"] = round(timeline_elapsed, 3)
+            if self._diagnostics_collector is not None:
+                self._diagnostics_collector.stage_timings["build_timeline"] = round(timeline_elapsed, 3)
+            timeline_events = int(timeline_result.get("new_events") or 0)
+            runtime_context.update(timeline_status="complete")
+            acquisition_watchdog.stage_end("Timeline", detail=f"{timeline_events} events")
+            self._emit_pipeline(
+                "build_timeline",
+                f"Timeline: {timeline_events} events",
+                fraction=1.0,
+                files_done=timeline_events,
+                files_total=max(timeline_events, 1),
+            )
+
+            chat_source_intelligence = self._run_chat_source_intelligence()
+            self._emit_pipeline("parser", "Parsing messaging artifacts", fraction=0.0)
+            messaging_result = self._parse_messaging_after_acquisition()
+            browser_result = self._parse_browser_after_acquisition()
+            system_result = self._parse_system_after_acquisition()
+            self._emit_pipeline("parser", "Parser stage complete", fraction=1.0)
+
+            runtime_context.update(trail_status="running")
+            acquisition_watchdog.stage_start("Trail", detail="Trail reconstruction")
+            self._emit_pipeline("build_trails", "Trail reconstruction", fraction=0.0)
+            trail_start = perf_counter()
+            trail_result = self._build_trails_after_acquisition()
+            trail_elapsed = perf_counter() - trail_start
+            trail_result["elapsed_seconds"] = round(trail_elapsed, 3)
+            if self._diagnostics_collector is not None:
+                self._diagnostics_collector.stage_timings["build_trails"] = round(trail_elapsed, 3)
+            trails_total = int(trail_result.get("trails_total") or trail_result.get("trails_created") or 0)
+            runtime_context.update(trail_status="complete")
+            acquisition_watchdog.stage_end("Trail", detail=f"{trails_total} trails")
+            self._emit_pipeline(
+                "build_trails",
+                f"Trail reconstruction: {trails_total} trails",
+                fraction=1.0,
+                files_done=trails_total,
+                files_total=max(trails_total, 1),
+            )
 
         coverage_report = build_coverage_report(
             case_number=self.case_number,
@@ -851,6 +996,8 @@ class AcquisitionEngine:
             "system": system_result,
             "trails": trail_result,
             "connector": connector_result,
+            "production_pipeline": production_pipeline.summary(),
+            "acquisition_schedule": schedule.as_dict(),
             **finalize_result,
         }
 

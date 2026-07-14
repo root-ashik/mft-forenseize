@@ -8,8 +8,8 @@ from typing import Any, Dict, List, Optional, Tuple
 class WeightedProgressCalculator:
     """Map stage-level byte/file weights into a smooth 0–100 execute-acquisition band."""
 
-    EXECUTE_START = 18
-    EXECUTE_END = 85
+    EXECUTE_START = 15
+    EXECUTE_END = 75
 
     def __init__(self, discovery_summary: Optional[Dict[str, Any]] = None) -> None:
         self._stage_weights: Dict[str, float] = {}

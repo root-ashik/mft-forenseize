@@ -1,0 +1,519 @@
+"""Evidence Viewer main window — three-pane professional layout."""
+
+from __future__ import annotations
+
+import csv
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSplitter,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.evidence.legacy_migration import migrate_legacy_evidence_index
+from core.evidence.manager import EvidenceManager
+from core.utils.logger import get_logger
+from database.case_manager import get_device_record, load_case
+from database.repositories.acquisition_repository import AcquisitionRepository
+from database.repositories.bookmark_repository import BookmarkRepository
+from database.repositories.note_repository import NoteRepository
+from ui.evidence_viewer.category_tree import CategoryTreePanel
+from ui.evidence_viewer.constants import DEBOUNCE_MS
+from ui.evidence_viewer.evidence_table import EvidenceTableView
+from ui.evidence_viewer.filter_toolbar import FilterToolbar
+from ui.evidence_viewer.preview_panel import PreviewPanel
+from ui.evidence_viewer.query_builder import build_evidence_query_kwargs, resolve_sort_order_by
+from ui.evidence_viewer.status_bar import EvidenceStatusBar
+from ui.evidence_viewer.thumbnail_cache import ThumbnailCache
+from ui.evidence_viewer.workers import EvidenceQueryWorker
+
+logger = get_logger(__name__)
+
+
+def _status_chip(initial_text: str = "Unknown"):
+    from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
+
+    chip = QWidget()
+    layout = QHBoxLayout(chip)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(6)
+    dot = QLabel(chip)
+    dot.setObjectName("status-dot")
+    dot.setProperty("status", "idle")
+    text = QLabel(initial_text, chip)
+    text.setObjectName("info-value")
+    layout.addWidget(dot)
+    layout.addWidget(text)
+    layout.addStretch()
+    return chip, dot, text
+
+
+class EvidenceViewer(QMainWindow):
+    """Three-pane evidence browser optimized for large cases."""
+
+    start_acquisition_requested = Signal()
+
+    def __init__(
+        self,
+        case_number: Optional[str] = None,
+        device_uid: Optional[str] = None,
+        db_path: Optional[str] = None,
+        focus_evidence_id: Optional[int] = None,
+    ):
+        super().__init__()
+        self.case_number = case_number
+        self.device_uid = device_uid
+        self._db_path = db_path
+        self._pending_focus_evidence_id = focus_evidence_id
+
+        self.evidence_manager = EvidenceManager(db_path)
+        self.evidence_repository = self.evidence_manager.repository
+        self.bookmark_repository = BookmarkRepository(db_path)
+        self.note_repository = NoteRepository(db_path)
+        self.acquisition_repository = AcquisitionRepository(db_path)
+
+        self.total_evidence_count = 0
+        self.filtered_total_count = 0
+        self.filtered_ids: List[int] = []
+        self.filtered_stats: Dict[str, Any] = {}
+        self.selected_scope: Dict[str, Any] = {"scope": "all"}
+        self.acquisition_status = "pending"
+        self.last_acquired_at: Optional[datetime] = None
+
+        cache_root = self._thumbnail_cache_root()
+        self.thumbnail_cache = ThumbnailCache(cache_root)
+        self.thumbnail_cache.subscribe(self._on_thumbnail_ready)
+
+        self._filter_debounce = QTimer(self)
+        self._filter_debounce.setSingleShot(True)
+        self._filter_debounce.setInterval(DEBOUNCE_MS)
+        self._filter_debounce.timeout.connect(self._apply_filter_now)
+
+        self._query_thread: Optional[QThread] = None
+        self._query_worker: Optional[EvidenceQueryWorker] = None
+
+        self._build_ui()
+        self._load_data()
+
+    def _thumbnail_cache_root(self) -> Path:
+        if self.case_number:
+            return Path(__file__).resolve().parents[2] / "cases" / self.case_number / ".thumbnails"
+        return Path(__file__).resolve().parents[2] / "cases" / ".thumbnails"
+
+    def _build_ui(self) -> None:
+        self.setWindowTitle("MFT-Pro Evidence Viewer")
+        self.resize(1400, 820)
+        self.setMinimumSize(1100, 680)
+
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(8, 8, 8, 4)
+        root.setSpacing(6)
+
+        root.addWidget(self._build_compact_header())
+
+        self.content_stack = QStackedWidget(self)
+        self.content_stack.addWidget(self._build_empty_state())
+        self.content_stack.addWidget(self._build_workspace())
+        root.addWidget(self.content_stack, stretch=1)
+
+        self.status_bar = EvidenceStatusBar(self)
+        self.setStatusBar(self.status_bar)
+
+    def _build_compact_header(self) -> QFrame:
+        header = QFrame(self)
+        header.setObjectName("card")
+        layout = QHBoxLayout(header)
+        layout.setContentsMargins(12, 8, 12, 8)
+
+        title_block = QVBoxLayout()
+        title = QLabel("Evidence Viewer")
+        title.setObjectName("page-title")
+        subtitle = QLabel("Forensic evidence review workspace")
+        subtitle.setObjectName("subtitle")
+        title_block.addWidget(title)
+        title_block.addWidget(subtitle)
+        layout.addLayout(title_block)
+
+        info = QGridLayout()
+        self.header_case_number_value = QLabel("-")
+        self.header_investigator_value = QLabel("-")
+        self.header_device_value = QLabel("-")
+        self.header_device_value.setWordWrap(True)
+        status_chip, self.header_status_dot, self.header_status_text = _status_chip("Unknown")
+        for col, (label_text, value) in enumerate(
+            [
+                ("Case", self.header_case_number_value),
+                ("Investigator", self.header_investigator_value),
+                ("Device", self.header_device_value),
+                ("Acquisition", status_chip),
+            ]
+        ):
+            label = QLabel(label_text)
+            label.setObjectName("info-label")
+            info.addWidget(label, 0, col)
+            info.addWidget(value, 1, col)
+        layout.addLayout(info, stretch=1)
+
+        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn.clicked.connect(self._load_data)
+        layout.addWidget(self.refresh_btn)
+        return header
+
+    def _build_empty_state(self) -> QWidget:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.addStretch()
+        card = QFrame(page)
+        card.setObjectName("card")
+        card.setMaximumWidth(480)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(24, 24, 24, 24)
+        title = QLabel("No Evidence Acquired Yet")
+        title.setObjectName("section-title")
+        title.setAlignment(Qt.AlignCenter)
+        message = QLabel(
+            "Connect a device and run an acquisition to populate the evidence viewer."
+        )
+        message.setObjectName("muted")
+        message.setWordWrap(True)
+        message.setAlignment(Qt.AlignCenter)
+        start_btn = QPushButton("Start Acquisition")
+        start_btn.setObjectName("action-btn")
+        start_btn.clicked.connect(self.start_acquisition_requested.emit)
+        card_layout.addWidget(title)
+        card_layout.addWidget(message)
+        card_layout.addWidget(start_btn, alignment=Qt.AlignCenter)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(card)
+        row.addStretch()
+        layout.addLayout(row)
+        layout.addStretch()
+        return page
+
+    def _build_workspace(self) -> QWidget:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+
+        self.filter_toolbar = FilterToolbar(page)
+        self.filter_toolbar.set_change_handler(self._schedule_filter)
+        self.filter_toolbar.set_export_handler(self._export_current_view)
+        layout.addWidget(self.filter_toolbar)
+
+        splitter = QSplitter(Qt.Horizontal, page)
+        self.category_panel = CategoryTreePanel(page)
+        self.category_panel.set_scope_handler(self._on_scope_changed)
+        splitter.addWidget(self.category_panel)
+
+        self.evidence_table = EvidenceTableView(self.evidence_repository, self.thumbnail_cache, page)
+        self.evidence_table.selection_changed.connect(self._on_record_selected)
+        self.evidence_table.open_requested.connect(self._on_record_open)
+        splitter.addWidget(self.evidence_table)
+
+        self.preview_panel = PreviewPanel(page)
+        splitter.addWidget(self.preview_panel)
+
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 6)
+        splitter.setStretchFactor(2, 3)
+        layout.addWidget(splitter, stretch=1)
+        return page
+
+    # -- data lifecycle -----------------------------------------------------
+
+    def _cases_root(self) -> Path:
+        return Path(__file__).resolve().parents[2] / "cases"
+
+    def _case_root(self) -> Optional[Path]:
+        if not self.case_number:
+            return None
+        return self._cases_root() / self.case_number
+
+    def _run_legacy_migration_if_needed(self) -> None:
+        case_root = self._case_root()
+        if not case_root or not case_root.exists():
+            return
+        devices_root = case_root / "devices"
+        if not devices_root.exists():
+            return
+        if self.device_uid:
+            candidates = [(self.device_uid, devices_root / self.device_uid)]
+        else:
+            candidates = [(path.name, path) for path in sorted(devices_root.iterdir()) if path.is_dir()]
+        for candidate_device_uid, device_root in candidates:
+            if device_root.exists():
+                try:
+                    migrate_legacy_evidence_index(
+                        self.case_number, candidate_device_uid, device_root, db_path=self._db_path
+                    )
+                except Exception:
+                    logger.exception("Legacy evidence migration failed for device %s", candidate_device_uid)
+
+    def _load_data(self) -> None:
+        if self.case_number:
+            self._run_legacy_migration_if_needed()
+            self.total_evidence_count = self.evidence_repository.count(
+                case_number=self.case_number, device_uid=self.device_uid
+            )
+        else:
+            self.total_evidence_count = 0
+
+        self._refresh_acquisition_status()
+        self._refresh_header_context()
+
+        if self.total_evidence_count:
+            self.content_stack.setCurrentIndex(1)
+            self.selected_scope = {"scope": "all"}
+            self._refresh_tree()
+            extensions = self.evidence_repository.list_distinct_extensions(
+                case_number=self.case_number, device_uid=self.device_uid
+            )
+            self.filter_toolbar.set_extensions(extensions)
+            self._apply_filter_now()
+            self._apply_pending_focus()
+        else:
+            self.content_stack.setCurrentIndex(0)
+
+    def _refresh_tree(self) -> None:
+        device_label = self.device_uid or "All Devices"
+        if not self.device_uid and self.case_number:
+            device_uids = self.evidence_repository.list_distinct_device_uids(self.case_number)
+            if len(device_uids) > 1:
+                device_label = f"All Devices ({len(device_uids)})"
+        bookmarked_count = self.evidence_repository.count(
+            case_number=self.case_number, device_uid=self.device_uid, bookmark_flag=True
+        )
+        category_counts = self.evidence_repository.count_by_category(
+            case_number=self.case_number, device_uid=self.device_uid
+        )
+        self.category_panel.rebuild(
+            case_number=self.case_number or "Case",
+            device_label=device_label,
+            total_count=self.total_evidence_count,
+            bookmarked_count=bookmarked_count,
+            category_counts=category_counts,
+        )
+
+    def _current_query(self) -> tuple[Dict[str, Any], str]:
+        state = self.filter_toolbar.filter_state()
+        kwargs = build_evidence_query_kwargs(scope=self.selected_scope, **state)
+        order_by = resolve_sort_order_by(state["sort_field"], state["sort_order"])
+        return kwargs, order_by
+
+    def _schedule_filter(self) -> None:
+        self._filter_debounce.start()
+
+    def _apply_filter_now(self) -> None:
+        if not self.case_number or not self.total_evidence_count:
+            self.filtered_ids = []
+            self.filtered_total_count = 0
+            self.evidence_table.set_evidence_ids([])
+            self._update_status_bar(selected_count=0)
+            return
+
+        if self._query_thread is not None and self._query_thread.isRunning():
+            return
+
+        query_kwargs, order_by = self._current_query()
+        self._query_thread = QThread(self)
+        self._query_worker = EvidenceQueryWorker(
+            self.evidence_repository,
+            case_number=self.case_number,
+            device_uid=self.device_uid,
+            query_kwargs=query_kwargs,
+            order_by=order_by,
+        )
+        self._query_worker.moveToThread(self._query_thread)
+        self._query_thread.started.connect(self._query_worker.run)
+        self._query_worker.finished.connect(self._on_query_finished)
+        self._query_worker.failed.connect(self._on_query_failed)
+        self._query_worker.finished.connect(self._query_thread.quit)
+        self._query_worker.failed.connect(self._query_thread.quit)
+        self._query_thread.finished.connect(self._cleanup_query_thread)
+        self._query_thread.start()
+
+    def _on_query_finished(self, ids: List[int], total: int, stats: Dict[str, Any]) -> None:
+        self.filtered_ids = ids
+        self.filtered_total_count = total
+        self.filtered_stats = stats
+        self.thumbnail_cache.clear()
+        self.evidence_table.set_evidence_ids(ids)
+        self._update_status_bar(selected_count=len(self.evidence_table.selected_records()))
+
+    def _on_query_failed(self, message: str) -> None:
+        QMessageBox.warning(self, "Evidence Query Failed", message)
+
+    def _cleanup_query_thread(self) -> None:
+        self._query_thread = None
+        self._query_worker = None
+
+    def _on_scope_changed(self, scope: Dict[str, Any]) -> None:
+        self.selected_scope = scope
+        self._schedule_filter()
+
+    def _on_thumbnail_ready(self, evidence_id: int, icon) -> None:
+        self.evidence_table.evidence_model.update_thumbnail(evidence_id, icon)
+
+    def _on_record_selected(self, record: Dict[str, Any]) -> None:
+        neighbors = self.evidence_table.evidence_model.all_loaded_records()
+        self.preview_panel.show_record(record, image_neighbors=neighbors)
+        self._update_status_bar(selected_count=len(self.evidence_table.selected_records()))
+
+    def _on_record_open(self, record: Dict[str, Any]) -> None:
+        self.preview_panel.show_record(record, image_neighbors=self.evidence_table.evidence_model.all_loaded_records())
+
+    def _update_status_bar(self, *, selected_count: int) -> None:
+        self.status_bar.update_stats(
+            selected_count=selected_count,
+            displayed_count=len(self.filtered_ids),
+            filtered_count=self.filtered_total_count,
+            stats=self.filtered_stats,
+        )
+
+    def _apply_pending_focus(self) -> None:
+        evidence_id = self._pending_focus_evidence_id
+        if evidence_id is None:
+            return
+        self._pending_focus_evidence_id = None
+        record = self.evidence_repository.find_by_id(evidence_id)
+        if not record or not record.get("sha256"):
+            return
+        self.selected_scope = {"scope": "all"}
+        self.filter_toolbar.hash_box.setText(record["sha256"])
+        self._apply_filter_now()
+
+    def _export_current_view(self) -> None:
+        if not self.filtered_ids:
+            QMessageBox.information(self, "Export", "No evidence rows to export.")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export Current View", "", "CSV Files (*.csv)")
+        if not path:
+            return
+        records = self.evidence_repository.find_many_by_ids(self.filtered_ids[:5000])
+        ordered = [records[eid] for eid in self.filtered_ids[:5000] if eid in records]
+        fieldnames = [
+            "id", "filename", "category", "size", "sha256", "created_time", "modified_time", "acquired_time", "collector_name",
+        ]
+        with open(path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            for row in ordered:
+                writer.writerow(row)
+        QMessageBox.information(self, "Export", f"Exported {len(ordered):,} rows.")
+
+    # -- header / acquisition status ----------------------------------------
+
+    def _refresh_header_context(self) -> None:
+        case_data = load_case(self.case_number) if self.case_number else None
+        self.header_case_number_value.setText(self.case_number or "-")
+        self.header_investigator_value.setText((case_data or {}).get("examiner_name") or "Unassigned")
+
+        device_label = "No Device Linked"
+        if self.device_uid:
+            device_record = get_device_record(self.case_number, self.device_uid) if self.case_number else None
+            if device_record and device_record.get("model"):
+                manufacturer = device_record.get("manufacturer") or ""
+                device_label = f"{device_record['model']} ({manufacturer})" if manufacturer else device_record["model"]
+            else:
+                device_label = self.device_uid
+        elif self.case_number:
+            device_uids = self.evidence_repository.list_distinct_device_uids(self.case_number)
+            if len(device_uids) == 1:
+                device_label = device_uids[0]
+            elif len(device_uids) > 1:
+                device_label = f"All Devices ({len(device_uids)})"
+        self.header_device_value.setText(device_label)
+
+        if self.acquisition_status == "acquired":
+            status_text = "Acquired"
+            if self.last_acquired_at:
+                status_text += f" · {self.last_acquired_at.strftime('%Y-%m-%d %H:%M')}"
+            self.header_status_dot.setProperty("status", "ok")
+            self.header_status_text.setText(status_text)
+        else:
+            self.header_status_dot.setProperty("status", "warning")
+            self.header_status_text.setText("Pending")
+        self.header_status_dot.style().unpolish(self.header_status_dot)
+        self.header_status_dot.style().polish(self.header_status_dot)
+
+    @staticmethod
+    def _parse_timestamp(value: Any) -> Optional[datetime]:
+        if not value:
+            return None
+        if isinstance(value, datetime):
+            return value
+        text = str(value)
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f"):
+            try:
+                return datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+        try:
+            return datetime.fromisoformat(text)
+        except ValueError:
+            return None
+
+    def _latest_completed_acquisition_run(self) -> Optional[Dict[str, Any]]:
+        if self.device_uid:
+            run = self.acquisition_repository.latest_for_device(self.case_number, self.device_uid)
+            runs = [run] if run else []
+        else:
+            runs = self.acquisition_repository.list_by_case(self.case_number)
+        for run in runs:
+            if run and str(run.get("status", "")).startswith("completed"):
+                return run
+        return None
+
+    def _refresh_acquisition_status(self) -> None:
+        if not self.case_number:
+            self.acquisition_status = "pending"
+            self.last_acquired_at = None
+            return
+        latest_run = self._latest_completed_acquisition_run()
+        if latest_run:
+            self.acquisition_status = "acquired"
+            self.last_acquired_at = self._parse_timestamp(latest_run.get("completed_at") or latest_run.get("started_at"))
+            return
+        latest_records = self.evidence_repository.filter(
+            case_number=self.case_number,
+            device_uid=self.device_uid,
+            order_by="acquired_time DESC",
+            limit=1,
+        )
+        if latest_records:
+            self.acquisition_status = "acquired"
+            self.last_acquired_at = self._parse_timestamp(latest_records[0].get("acquired_time"))
+        else:
+            self.acquisition_status = "pending"
+            self.last_acquired_at = None
+
+
+def main() -> None:
+    app = QApplication(sys.argv)
+    viewer = EvidenceViewer(case_number="DEMO-CASE")
+    viewer.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

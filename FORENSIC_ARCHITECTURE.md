@@ -2320,3 +2320,109 @@ Tests: `tests/test_phase82_whatsapp_conversation_recovery.py`.
 ---
 
 *Last updated as part of Phase 8.2 — WhatsApp Conversation Recovery Engine.*
+
+---
+
+### 4.24 Production Acquisition Engine (Phase 8.3)
+
+Phase 8.3 refactors the acquisition engine for **stability, performance, and
+responsive UI** on real Android devices. No new forensic artifacts are added.
+
+**Package additions:**
+
+| Module | Role |
+|--------|------|
+| `stage_pipeline.py` | Seven-stage production pipeline with checkpoints |
+| `scheduler.py` | Investigation-aware collector scheduling |
+| `progress_engine.py` | Byte-weighted progress bands (0–5% prep … 95–100% reports) |
+| `adb_cache.py` | Memoized ADB queries; sandbox short-circuit |
+
+**Production stages:**
+
+1. **Case Preparation** — validate case, output folders, session, logs
+2. **Device Validation** — ADB, authorization, device info, storage, root (cached)
+3. **Connector** — install/collect/merge **before** ADB acquisition
+4. **ADB Acquisition** — scheduled collectors only; messaging before browser
+5. **Evidence Registration** — hash, verify, store
+6. **Parser** — messaging (+ browser when enabled), timeline, trail
+7. **Reports** — validation, coverage, diagnostics
+
+**Progress bands:**
+
+| Stage | Percent |
+|-------|---------|
+| Preparation | 0–5% |
+| Connector | 5–15% |
+| ADB | 15–75% |
+| Hash | 75–82% |
+| Parser | 82–90% |
+| Timeline | 90–95% |
+| Reports | 95–100% |
+
+**Scheduler rules:**
+
+- **Chat Investigation** — WhatsApp, Telegram, Signal, Messenger, Instagram, media, downloads; **browser collectors disabled**
+- **Full Logical** — all collectors; messaging runs before browser
+- Collector failure returns `skipped`/`failed`/`partial` and acquisition continues
+
+**Thread model:**
+
+- All heavy work runs on `QThread` workers (`IntelligentAcquisitionWorker`, `CapabilityScanWorker`, `DeviceProbeWorker`, `ConnectorInstallWorker`)
+- Qt UI thread updates progress only
+
+**Checkpoints:** `acquisition_checkpoint.json` + `acquisition_state.json` after every pipeline stage for crash resume.
+
+**Integration:** :meth:`core.acquisition.engine.AcquisitionEngine.run` orchestrates the production pipeline; :meth:`core.extraction_manager.ExtractionManager.run_intelligent_acquisition` passes `investigation_type` and capability report for lightweight pre-scan (skips full recursive inventory when wizard scan exists).
+
+Tests: `tests/test_phase83_production_acquisition.py`.
+
+---
+
+### 4.25 Acquisition Workflow Optimization (Phase 8.3.1)
+
+Phase 8.3.1 optimizes **connector UX**, **Chat Investigation scheduling**, and
+**post-acquisition ordering** without adding new forensic artifact types.
+
+**Connector workflow (`core/connector/`):**
+
+| Module | Role |
+|--------|------|
+| `apk_check.py` | Sub-second local APK existence check before offering Install |
+| `install_workflow.py` | Background install → launch → handshake (30s max); timing logs |
+| `verification.py` | `verify_connector_export()` after connector collection |
+
+**Connector wizard behavior:**
+
+- APK missing → inform investigator immediately; Skip enabled; Install disabled
+- Skip → synchronous `record_skip_install()` (<1s); no worker thread
+- Install → `ConnectorInstallWorker` on `QThread`; UI never blocked
+- Handshake timeout → **Retry**, **Skip**, **Cancel** (never auto-uninstall)
+- Uninstall prompt only after **full** acquisition success
+
+**Chat Investigation scheduler (Phase 8.3.1 whitelist):**
+
+Enabled: WhatsApp, WhatsApp Business (via `whatsapp_media`), Telegram, Signal,
+Messenger, Instagram, contacts, media, downloads.
+
+Disabled: Chrome, Firefox, Brave, Edge, Opera, Samsung Browser (`browser_artifacts`),
+system artifacts, file inventory, documents, music, device info, installed apps.
+
+**Chat Investigation post-acquisition order** (`workflow/chat_investigation_workflow.py`):
+
+1. Chat Source Intelligence
+2. WhatsApp conversation recovery
+3. Messaging parsers
+4. Timeline
+5. Trail reconstruction
+
+(Browser/system parsers skipped. WhatsApp detect → discover → acquire → register
+runs during ADB via `WhatsAppAcquisitionEngine`.)
+
+**Progress telemetry (wizard):** stage, application, artifact, files, bytes,
+speed, ETA, elapsed, overall + stage percent.
+
+Tests: `tests/test_phase831_acquisition_workflow.py`.
+
+---
+
+*Last updated as part of Phase 8.3.1 — Acquisition Workflow Optimization.*

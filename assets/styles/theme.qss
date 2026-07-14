@@ -95,6 +95,21 @@ QLabel#preview-surface {
     border-radius: 12px;
 }
 
+QTreeWidget, QTableView {
+    border: none;
+    background: transparent;
+}
+
+QStatusBar {
+    background-color: #041A33;
+    color: #A5B4C7;
+}
+
+QScrollArea {
+    border: none;
+    background: transparent;
+}
+
 QLabel#status-dot {
     border-radius: 6px;
     min-width: 12px;

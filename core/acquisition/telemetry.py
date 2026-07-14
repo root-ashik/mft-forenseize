@@ -37,6 +37,8 @@ class ProgressTelemetry:
     current_artifact: str = ""
     elapsed_seconds: float = 0.0
     transferred_files: int = 0
+    overall_stage: str = ""
+    stage_percent: int = 0
 
     def as_dict(self) -> Dict[str, Any]:
         return asdict(self)

@@ -9,6 +9,20 @@ from core.connector.models import WorkflowCompletionState
 from core.connector.persistence import load_workflow_state, save_workflow_state
 
 
+def verify_connector_export(collect_result: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify connector export package after collection."""
+    pulled = collect_result.get("pulled_files") or []
+    verified_files = [path for path in pulled if path]
+    status = collect_result.get("status", "partial")
+    valid = status in {"success", "partial"} and len(verified_files) > 0
+    return {
+        "status": "verified" if valid else "unverified",
+        "file_count": len(verified_files),
+        "session_id": collect_result.get("session_id"),
+        "export_verified": valid,
+    }
+
+
 def can_uninstall_connector(device_root: Path) -> tuple[bool, List[str]]:
     """Return whether uninstall is safe and any blocking tasks."""
     state = load_workflow_state(device_root)

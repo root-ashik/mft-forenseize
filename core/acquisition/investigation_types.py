@@ -18,24 +18,21 @@ class InvestigationType:
 
 
 CHAT_INVESTIGATION_STAGES: Tuple[str, ...] = (
-    "device_information",
-    "installed_apps",
     "contacts",
     "whatsapp_media",
     "telegram_media",
     "signal_media",
     "messenger_media",
     "instagram_media",
-    "browser_artifacts",
-    "system_artifacts",
-    "file_system_inventory",
+    "media_files",
+    "downloads",
 )
 
 INVESTIGATION_TYPES: Dict[str, InvestigationType] = {
     "chat_investigation": InvestigationType(
         key="chat_investigation",
         label="Chat Investigation",
-        description="Messaging apps, browser context, system metadata, and chat-related artifacts.",
+        description="Messaging apps, contacts, media, and downloads — browser and unrelated collectors disabled.",
         stages=CHAT_INVESTIGATION_STAGES,
         is_default=True,
     ),

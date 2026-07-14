@@ -5,9 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from core.connector.apk_check import connector_apk_status
 from core.connector.collector import ConnectorCollector
+from core.connector.install_workflow import run_connector_install_workflow
 from core.connector.lifecycle import (
-    install_connector,
     is_connector_installed,
     record_skip_install,
     uninstall_connector,
@@ -16,7 +17,7 @@ from core.connector.merge import merge_connector_evidence
 from core.connector.models import ConnectorLifecycleRecord
 from core.connector.persistence import load_connector_record, save_connector_record
 from core.connector.session import generate_session
-from core.connector.verification import can_uninstall_connector, mark_workflow_partial, update_workflow_from_engine_result
+from core.connector.verification import can_uninstall_connector, mark_workflow_partial, update_workflow_from_engine_result, verify_connector_export
 
 
 class ConnectorLifecycleManager:
@@ -50,16 +51,22 @@ class ConnectorLifecycleManager:
     def record(self) -> ConnectorLifecycleRecord:
         return load_connector_record(self.device_root)
 
+    def check_apk(self) -> Dict[str, Any]:
+        return connector_apk_status()
+
     def prepare_install(self, investigator_choice: str) -> Dict[str, Any]:
         """Handle explicit Install or Skip — never auto-install."""
         if investigator_choice == "skip":
             record_skip_install(self.device_root)
             self.log("INFO", "Investigator skipped connector installation")
             return {"status": "skipped", "choice": "skip"}
-        return install_connector(
+
+        return run_connector_install_workflow(
             self.run_adb,
             self.device_root,
-            investigator_choice="install",
+            case_number=self.case_number,
+            device_id=self.device_id,
+            log=self.log,
         )
 
     def create_session(self):
@@ -90,11 +97,18 @@ class ConnectorLifecycleManager:
             register_evidence=self.register_evidence,
         )
         collect_result = collector.collect(session)
+        verification = verify_connector_export(collect_result)
         merge_result = merge_connector_evidence(collect_result, self.evidence_index)
+        self.log(
+            "INFO",
+            f"Connector export verification: {verification.get('status')} "
+            f"files={verification.get('file_count', 0)}",
+        )
         return {
             "status": collect_result.get("status", "partial"),
             "collection": collect_result,
             "merge": merge_result,
+            "verification": verification,
         }
 
     def finalize_workflow(self, engine_result: Dict[str, Any], acquisition_status: str) -> None:

@@ -12,6 +12,10 @@ Official reference library for forensic acquisition and parsing.
 | [ANDROID_STORAGE_REFERENCE.md](ANDROID_STORAGE_REFERENCE.md) | Android storage zones, API 29–36, OEM differences |
 | [APPLICATION_STORAGE_MATRIX.md](APPLICATION_STORAGE_MATRIX.md) | Master artifact matrix (Public / ADB / Connector / Parser) |
 
+## Phase 8.3 — Production Acquisition Engine
+
+Implementation: `core/acquisition/stage_pipeline.py`, `scheduler.py`, `progress_engine.py`, `adb_cache.py` — see [FORENSIC_ARCHITECTURE.md](../FORENSIC_ARCHITECTURE.md) §4.24.
+
 ## Phase 8.2 — WhatsApp Conversation Recovery Engine
 
 Implementation: `core/chat_parser/` — see [FORENSIC_ARCHITECTURE.md](../FORENSIC_ARCHITECTURE.md) §4.23.

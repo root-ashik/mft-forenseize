@@ -167,6 +167,14 @@ class EvidenceRepository:
         date_column: str = "acquired_time",
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        category_prefix: Optional[str] = None,
+        category_in: Optional[List[str]] = None,
+        extension_in: Optional[List[str]] = None,
+        path_contains: Optional[str] = None,
+        timeline_linked: Optional[bool] = None,
+        conversation_linked: Optional[bool] = None,
+        parser_ready: Optional[bool] = None,
+        acquisition_source: Optional[str] = None,
     ) -> Tuple[List[str], List[Any]]:
         equality_filters: Dict[str, Any] = {
             "case_number": case_number,
@@ -228,6 +236,81 @@ class EvidenceRepository:
             hash_like_term = f"%{hash_query}%"
             clauses.append("(sha256 LIKE ? OR md5 LIKE ?)")
             params.extend([hash_like_term, hash_like_term])
+
+        if category_prefix:
+            clauses.append("category LIKE ?")
+            params.append(f"{category_prefix}%")
+
+        if category_in:
+            placeholders = ", ".join("?" for _ in category_in)
+            clauses.append(f"category IN ({placeholders})")
+            params.extend(category_in)
+
+        if extension_in:
+            placeholders = ", ".join("?" for _ in extension_in)
+            clauses.append(f"LOWER(extension) IN ({placeholders})")
+            params.extend([ext.lower() for ext in extension_in])
+
+        if path_contains:
+            like_term = f"%{path_contains}%"
+            clauses.append(
+                "(LOWER(path) LIKE ? OR LOWER(destination_path) LIKE ? OR LOWER(source_path) LIKE ? OR LOWER(filename) LIKE ?)"
+            )
+            params.extend([like_term.lower()] * 4)
+
+        if timeline_linked is True:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM timeline_events te WHERE te.evidence_id = evidence.id)"
+            )
+        elif timeline_linked is False:
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM timeline_events te WHERE te.evidence_id = evidence.id)"
+            )
+
+        if conversation_linked is True:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM attachments a WHERE a.evidence_id = evidence.id)"
+            )
+        elif conversation_linked is False:
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM attachments a WHERE a.evidence_id = evidence.id)"
+            )
+
+        if parser_ready is True:
+            clauses.append(
+                "("
+                "LOWER(extension) IN ('db', 'sqlite', 'sqlite3', 'db3', 'sql') "
+                "AND LOWER(filename) NOT LIKE '%crypt%' "
+                "AND LOWER(filename) NOT LIKE '%.enc%' "
+                "AND (integrity_status IS NULL OR integrity_status = '' OR integrity_status = 'verified')"
+                ")"
+            )
+        elif parser_ready is False:
+            clauses.append(
+                "NOT ("
+                "LOWER(extension) IN ('db', 'sqlite', 'sqlite3', 'db3', 'sql') "
+                "AND LOWER(filename) NOT LIKE '%crypt%' "
+                "AND LOWER(filename) NOT LIKE '%.enc%' "
+                "AND (integrity_status IS NULL OR integrity_status = '' OR integrity_status = 'verified')"
+                ")"
+            )
+
+        if acquisition_source:
+            source_key = acquisition_source.lower()
+            if source_key == "connector":
+                clauses.append("(LOWER(collector_name) LIKE '%connector%')")
+            elif source_key == "adb":
+                clauses.append(
+                    "(collector_name IS NOT NULL AND collector_name != '' AND LOWER(collector_name) NOT LIKE '%connector%')"
+                )
+            elif source_key == "import":
+                clauses.append(
+                    "(LOWER(collector_name) LIKE '%import%' OR LOWER(category) LIKE '%import%')"
+                )
+            elif source_key == "manual":
+                clauses.append(
+                    "(LOWER(collector_name) LIKE '%manual%' OR LOWER(acquisition_status) = 'manual')"
+                )
 
         return clauses, params
 
@@ -372,6 +455,14 @@ class EvidenceRepository:
         date_column: str = "acquired_time",
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        category_prefix: Optional[str] = None,
+        category_in: Optional[List[str]] = None,
+        extension_in: Optional[List[str]] = None,
+        path_contains: Optional[str] = None,
+        timeline_linked: Optional[bool] = None,
+        conversation_linked: Optional[bool] = None,
+        parser_ready: Optional[bool] = None,
+        acquisition_source: Optional[str] = None,
         limit: Optional[int] = None,
         offset: Optional[int] = None,
         order_by: str = _DEFAULT_ORDER_BY,
@@ -409,6 +500,14 @@ class EvidenceRepository:
             date_column=date_column,
             date_from=date_from,
             date_to=date_to,
+            category_prefix=category_prefix,
+            category_in=category_in,
+            extension_in=extension_in,
+            path_contains=path_contains,
+            timeline_linked=timeline_linked,
+            conversation_linked=conversation_linked,
+            parser_ready=parser_ready,
+            acquisition_source=acquisition_source,
         )
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -479,6 +578,33 @@ class EvidenceRepository:
         finally:
             conn.close()
 
+    def list_distinct_extensions(
+        self,
+        case_number: Optional[str] = None,
+        device_uid: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[str]:
+        clauses: List[str] = ["extension IS NOT NULL", "extension != ''"]
+        params: List[Any] = []
+        if case_number:
+            clauses.append("case_number = ?")
+            params.append(case_number)
+        if device_uid:
+            clauses.append("device_uid = ?")
+            params.append(device_uid)
+        where_sql = f"WHERE {' AND '.join(clauses)}"
+        sql = (
+            f"SELECT DISTINCT LOWER(extension) AS extension FROM evidence {where_sql} "
+            f"ORDER BY extension LIMIT ?"
+        )
+        params.append(limit)
+        conn = self._connect()
+        try:
+            rows = conn.execute(sql, params).fetchall()
+            return [row["extension"] for row in rows if row["extension"]]
+        finally:
+            conn.close()
+
     def count(
         self,
         case_number: Optional[str] = None,
@@ -500,6 +626,14 @@ class EvidenceRepository:
         date_column: str = "acquired_time",
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        category_prefix: Optional[str] = None,
+        category_in: Optional[List[str]] = None,
+        extension_in: Optional[List[str]] = None,
+        path_contains: Optional[str] = None,
+        timeline_linked: Optional[bool] = None,
+        conversation_linked: Optional[bool] = None,
+        parser_ready: Optional[bool] = None,
+        acquisition_source: Optional[str] = None,
     ) -> int:
         """Count rows matching the same filter dimensions :meth:`filter` accepts.
 
@@ -527,6 +661,14 @@ class EvidenceRepository:
             date_column=date_column,
             date_from=date_from,
             date_to=date_to,
+            category_prefix=category_prefix,
+            category_in=category_in,
+            extension_in=extension_in,
+            path_contains=path_contains,
+            timeline_linked=timeline_linked,
+            conversation_linked=conversation_linked,
+            parser_ready=parser_ready,
+            acquisition_source=acquisition_source,
         )
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT COUNT(*) AS count FROM evidence {where_sql}"
@@ -535,5 +677,80 @@ class EvidenceRepository:
         try:
             row = conn.execute(sql, params).fetchone()
             return int(row["count"])
+        finally:
+            conn.close()
+
+    def list_ids(
+        self,
+        case_number: Optional[str] = None,
+        device_uid: Optional[str] = None,
+        order_by: str = _DEFAULT_ORDER_BY,
+        **filter_kwargs: Any,
+    ) -> List[int]:
+        """Return ordered evidence IDs for virtual scrolling (lightweight)."""
+        clauses, params = self._build_where(
+            case_number=case_number,
+            device_uid=device_uid,
+            **filter_kwargs,
+        )
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        safe_order_by = self._safe_order_by(order_by)
+        sql = f"SELECT id FROM evidence {where_sql} ORDER BY {safe_order_by}"
+
+        conn = self._connect()
+        try:
+            rows = conn.execute(sql, params).fetchall()
+            return [int(row["id"]) for row in rows]
+        finally:
+            conn.close()
+
+    def find_many_by_ids(self, evidence_ids: List[int]) -> Dict[int, Dict[str, Any]]:
+        """Batch-fetch evidence rows by primary key."""
+        if not evidence_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in evidence_ids)
+        sql = f"SELECT * FROM evidence WHERE id IN ({placeholders})"
+        conn = self._connect()
+        try:
+            rows = conn.execute(sql, evidence_ids).fetchall()
+            return {int(row["id"]): dict(row) for row in rows}
+        finally:
+            conn.close()
+
+    def aggregate_stats(
+        self,
+        case_number: Optional[str] = None,
+        device_uid: Optional[str] = None,
+        **filter_kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Summary stats for the evidence viewer status bar."""
+        clauses, params = self._build_where(
+            case_number=case_number,
+            device_uid=device_uid,
+            **filter_kwargs,
+        )
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT
+                COUNT(*) AS item_count,
+                COALESCE(SUM(size), 0) AS total_bytes,
+                SUM(CASE WHEN bookmark_flag = 1 THEN 1 ELSE 0 END) AS bookmarked_count,
+                SUM(CASE WHEN recovered_flag = 1 THEN 1 ELSE 0 END) AS recovered_count,
+                SUM(CASE WHEN deleted_flag = 1 THEN 1 ELSE 0 END) AS deleted_count,
+                SUM(CASE WHEN integrity_status = 'verified' THEN 1 ELSE 0 END) AS hash_verified_count
+            FROM evidence {where_sql}
+        """
+        conn = self._connect()
+        try:
+            row = conn.execute(sql, params).fetchone()
+            payload = dict(row) if row else {}
+            parser_ready = self.count(
+                case_number=case_number,
+                device_uid=device_uid,
+                parser_ready=True,
+                **{k: v for k, v in filter_kwargs.items() if k != "parser_ready"},
+            )
+            payload["parser_ready_count"] = parser_ready
+            return payload
         finally:
             conn.close()

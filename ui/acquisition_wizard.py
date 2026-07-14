@@ -29,6 +29,40 @@ from core.debug.crash_handler import wrap_qthread_worker_run
 from ui.connector_prompts import prompt_connector_uninstall
 
 
+class DeviceProbeWorker(QObject):
+    finished = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, manager: ExtractionManager):
+        super().__init__()
+        self.manager = manager
+
+    def run(self) -> None:
+        try:
+            self.finished.emit(self.manager.probe_device())
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class ConnectorInstallWorker(QObject):
+    finished = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, manager: ExtractionManager, choice: str):
+        super().__init__()
+        self.manager = manager
+        self.choice = choice
+
+    def run(self) -> None:
+        try:
+            if self.choice == "install":
+                self.finished.emit(self.manager.prepare_connector("install"))
+            else:
+                self.finished.emit(self.manager.prepare_connector("skip"))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class CapabilityScanWorker(QObject):
     finished = Signal(dict)
     progress = Signal(str)
@@ -97,6 +131,10 @@ class AcquisitionWizard(QDialog):
         self.connector_choice: Optional[str] = None
         self._scan_thread: Optional[QThread] = None
         self._scan_worker: Optional[CapabilityScanWorker] = None
+        self._probe_thread: Optional[QThread] = None
+        self._probe_worker: Optional[DeviceProbeWorker] = None
+        self._connector_thread: Optional[QThread] = None
+        self._connector_worker: Optional[ConnectorInstallWorker] = None
         self._acq_thread: Optional[QThread] = None
         self._acq_worker: Optional[IntelligentAcquisitionWorker] = None
 
@@ -201,8 +239,16 @@ class AcquisitionWizard(QDialog):
         self.connector_install_btn.clicked.connect(self._on_connector_install)
         self.connector_skip_btn = QPushButton("Skip")
         self.connector_skip_btn.clicked.connect(self._on_connector_skip)
+        self.connector_retry_btn = QPushButton("Retry")
+        self.connector_retry_btn.clicked.connect(self._on_connector_retry)
+        self.connector_retry_btn.hide()
+        self.connector_cancel_btn = QPushButton("Cancel")
+        self.connector_cancel_btn.clicked.connect(self.reject)
+        self.connector_cancel_btn.hide()
         actions.addWidget(self.connector_install_btn)
         actions.addWidget(self.connector_skip_btn)
+        actions.addWidget(self.connector_retry_btn)
+        actions.addWidget(self.connector_cancel_btn)
         actions.addStretch()
         card.layout().addLayout(actions)
         layout.addWidget(card)
@@ -210,6 +256,9 @@ class AcquisitionWizard(QDialog):
         return page
 
     def _load_connector_page(self) -> None:
+        self._hide_connector_timeout_actions()
+        apk_status = self.manager.check_connector_apk()
+
         if self.manager.connector_is_installed():
             self.connector_message.setText(
                 "The MFT-Pro Forensic Connector is already installed on this device.\n\n"
@@ -222,39 +271,133 @@ class AcquisitionWizard(QDialog):
             self.next_btn.setEnabled(True)
             return
 
+        if not apk_status.get("available"):
+            self.connector_message.setText(
+                "The MFT-Pro Forensic Connector APK is not bundled with this installation.\n\n"
+                f"{apk_status.get('message', '')}\n\n"
+                "You can continue acquisition without the connector."
+            )
+            self.connector_status.setText("Status: APK not available")
+            self.connector_choice = None
+            self.connector_install_btn.setEnabled(False)
+            self.connector_skip_btn.setEnabled(True)
+            self.next_btn.setEnabled(False)
+            return
+
         self.connector_message.setText(
             "The MFT-Pro Forensic Connector can collect additional Android artifacts "
             "that are not available through standard ADB acquisition.\n\n"
             "Do you want to install the temporary MFT-Pro Connector on this device?"
         )
-        self.connector_status.setText("")
+        self.connector_status.setText("Status: APK ready")
         self.connector_choice = None
         self.connector_install_btn.setEnabled(True)
         self.connector_skip_btn.setEnabled(True)
         self.next_btn.setEnabled(False)
 
-    def _on_connector_install(self) -> None:
-        result = self.manager.prepare_connector("install")
-        status = result.get("status", "error")
-        if status in {"success", "already_installed"}:
-            version = result.get("version", "")
-            self.connector_status.setText(f"Installed successfully{f' (v{version})' if version else ''}.")
-            self.connector_choice = "install"
-            self.next_btn.setEnabled(True)
-        else:
-            error = result.get("error", "Installation failed")
-            self.connector_status.setText(f"Install failed: {error}. Continuing without connector.")
-            self.connector_choice = "skip"
-            self.connector_install_btn.setEnabled(False)
-            self.connector_skip_btn.setEnabled(False)
-            self.next_btn.setEnabled(True)
+    def _hide_connector_timeout_actions(self) -> None:
+        self.connector_retry_btn.hide()
+        self.connector_cancel_btn.hide()
+        self.connector_install_btn.show()
+        self.connector_skip_btn.show()
 
-    def _on_connector_skip(self) -> None:
-        self.manager.prepare_connector("skip")
-        self.connector_status.setText("Skipped — acquisition will continue without the connector.")
-        self.connector_choice = "skip"
+    def _show_connector_timeout_actions(self) -> None:
+        self.connector_install_btn.hide()
+        self.connector_install_btn.setEnabled(False)
+        self.connector_skip_btn.show()
+        self.connector_skip_btn.setEnabled(True)
+        self.connector_retry_btn.show()
+        self.connector_cancel_btn.show()
+        self.connector_retry_btn.setEnabled(True)
+        self.connector_cancel_btn.setEnabled(True)
+
+    def _on_connector_install(self) -> None:
+        self._hide_connector_timeout_actions()
         self.connector_install_btn.setEnabled(False)
         self.connector_skip_btn.setEnabled(False)
+        self.connector_status.setText("Installing connector and waiting for handshake (max 30s)...")
+        self._start_connector_worker("install")
+
+    def _on_connector_skip(self) -> None:
+        """Skip is synchronous — completes in under one second."""
+        self._hide_connector_timeout_actions()
+        self.connector_install_btn.setEnabled(False)
+        self.connector_skip_btn.setEnabled(False)
+        try:
+            self.manager.prepare_connector("skip")
+            self.connector_status.setText("Skipped — acquisition will continue without the connector.")
+            self.connector_choice = "skip"
+        except Exception as exc:
+            self.connector_status.setText(f"Skip failed: {exc}. Continuing without connector.")
+            self.connector_choice = "skip"
+        self.next_btn.setEnabled(True)
+
+    def _on_connector_retry(self) -> None:
+        self.connector_choice = None
+        self.next_btn.setEnabled(False)
+        self._on_connector_install()
+
+    def _start_connector_worker(self, choice: str) -> None:
+        self._connector_thread = QThread(self)
+        self._connector_worker = ConnectorInstallWorker(self.manager, choice)
+        wrap_qthread_worker_run(self._connector_worker)
+        self._connector_worker.moveToThread(self._connector_thread)
+        self._connector_thread.started.connect(self._connector_worker.run)
+        self._connector_worker.finished.connect(lambda result: self._on_connector_finished(choice, result))
+        self._connector_worker.failed.connect(self._on_connector_failed)
+        self._connector_worker.finished.connect(self._connector_thread.quit)
+        self._connector_worker.failed.connect(self._connector_thread.quit)
+        self._connector_thread.start()
+
+    def _on_connector_finished(self, choice: str, result: Dict[str, Any]) -> None:
+        if choice == "install":
+            status = result.get("status", "error")
+            timings = result.get("timings") or {}
+            timing_note = ""
+            if timings:
+                parts = []
+                if timings.get("install_seconds") is not None:
+                    parts.append(f"install {timings['install_seconds']}s")
+                if timings.get("handshake_seconds") is not None:
+                    parts.append(f"handshake {timings['handshake_seconds']}s")
+                if parts:
+                    timing_note = f" ({', '.join(parts)})"
+
+            if status == "timeout":
+                self.connector_status.setText(
+                    f"Connector handshake timed out after 30 seconds{timing_note}. "
+                    "Retry installation, skip the connector, or cancel the wizard."
+                )
+                self.connector_choice = None
+                self._show_connector_timeout_actions()
+                self.next_btn.setEnabled(False)
+                return
+
+            if status in {"success", "already_installed"}:
+                version = result.get("version", "")
+                self.connector_status.setText(
+                    f"Installed successfully{f' (v{version})' if version else ''}{timing_note}."
+                )
+                self.connector_choice = "install"
+            else:
+                error = result.get("error", "Installation failed")
+                self.connector_status.setText(f"Install failed: {error}. You may skip to continue.")
+                self.connector_choice = None
+                self.connector_install_btn.setEnabled(False)
+                self.connector_skip_btn.setEnabled(True)
+                self.next_btn.setEnabled(False)
+                return
+        else:
+            self.connector_status.setText("Skipped — acquisition will continue without the connector.")
+            self.connector_choice = "skip"
+
+        self.connector_install_btn.setEnabled(False)
+        self.connector_skip_btn.setEnabled(False)
+        self.next_btn.setEnabled(True)
+
+    def _on_connector_failed(self, message: str) -> None:
+        self.connector_status.setText(f"Connector step failed: {message}. Continuing without connector.")
+        self.connector_choice = "skip"
         self.next_btn.setEnabled(True)
 
     def _build_scan_page(self) -> QWidget:
@@ -333,10 +476,29 @@ class AcquisitionWizard(QDialog):
         self.case_summary.setText("\n".join(lines))
 
     def _load_device_page(self) -> None:
-        self.device_details = self.manager.probe_device()
+        for widget in self.device_fields.values():
+            widget.setText("Loading...")
+        self._probe_thread = QThread(self)
+        self._probe_worker = DeviceProbeWorker(self.manager)
+        wrap_qthread_worker_run(self._probe_worker)
+        self._probe_worker.moveToThread(self._probe_thread)
+        self._probe_thread.started.connect(self._probe_worker.run)
+        self._probe_worker.finished.connect(self._on_device_probe_finished)
+        self._probe_worker.failed.connect(self._on_device_probe_failed)
+        self._probe_worker.finished.connect(self._probe_thread.quit)
+        self._probe_worker.failed.connect(self._probe_thread.quit)
+        self._probe_thread.start()
+
+    def _on_device_probe_finished(self, details: Dict[str, Any]) -> None:
+        self.device_details = details
         merged = {**self.device_info, **self.device_details}
         for key, widget in self.device_fields.items():
             widget.setText(str(merged.get(key, "—")))
+
+    def _on_device_probe_failed(self, message: str) -> None:
+        for widget in self.device_fields.values():
+            widget.setText("Unavailable")
+        self.device_details = {"error": message}
 
     def _start_capability_scan(self) -> None:
         investigation_type = self.investigation_combo.currentData() or DEFAULT_INVESTIGATION_TYPE
@@ -403,7 +565,7 @@ class AcquisitionWizard(QDialog):
                     f"Estimated size: {est.get('estimated_bytes', 0) / (1024 * 1024):.1f} MB",
                     f"Estimated duration: {est.get('estimated_duration', '—')}",
                     "",
-                    "Pipeline: discovery → inventory → queue → stream → hash → register → parse → timeline → trails",
+                    "Pipeline: preparation → validation → connector → ADB → hash → parser → timeline → reports",
                 ]
             )
         )
@@ -434,16 +596,22 @@ class AcquisitionWizard(QDialog):
     def _on_acquire_telemetry(self, telemetry) -> None:
         self.acquire_progress.setValue(telemetry.percent)
         remaining_bytes = max((telemetry.bytes_total or 0) - (telemetry.bytes_done or 0), 0)
+        overall_stage = getattr(telemetry, "overall_stage", "") or getattr(telemetry, "phase", "acquisition")
+        stage_percent = getattr(telemetry, "stage_percent", None)
         lines = [
-            f"Stage: {getattr(telemetry, 'current_stage', '') or getattr(telemetry, 'phase', 'acquisition')}",
-            f"Application: {getattr(telemetry, 'current_application', '') or telemetry.collector or '—'}",
+            f"Overall progress: {telemetry.percent}%",
+            f"Current stage: {overall_stage}" + (f" ({stage_percent}%)" if stage_percent is not None else ""),
+            f"Collector: {telemetry.collector or '—'}",
+            f"Application: {getattr(telemetry, 'current_application', '') or '—'}",
             f"Artifact: {getattr(telemetry, 'current_artifact', '') or '—'}",
             f"File: {getattr(telemetry, 'current_file', '') or '—'}",
+            f"Transferred files: {getattr(telemetry, 'transferred_files', telemetry.files_done)}/{telemetry.files_total or '—'}",
+            f"Transferred bytes: {telemetry.bytes_done / (1024 * 1024):.1f} MB"
+            + (f" / {telemetry.bytes_total / (1024 * 1024):.1f} MB" if telemetry.bytes_total else ""),
             f"Speed: {telemetry.speed_bytes_per_sec / (1024 * 1024):.2f} MB/s" if telemetry.speed_bytes_per_sec else "Speed: —",
-            f"ETA: {telemetry.eta_seconds or '—'}s",
+            f"ETA: {int(telemetry.eta_seconds)}s" if telemetry.eta_seconds else "ETA: —",
             f"Elapsed: {getattr(telemetry, 'elapsed_seconds', 0):.0f}s",
             f"Remaining: {remaining_bytes / (1024 * 1024):.1f} MB",
-            f"Files: {telemetry.files_done}/{telemetry.files_total}",
         ]
         self.acquire_status.setText("\n".join(lines))
 

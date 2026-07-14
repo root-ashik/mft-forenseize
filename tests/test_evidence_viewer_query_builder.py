@@ -76,6 +76,14 @@ class BuildEvidenceQueryKwargsTests(unittest.TestCase):
         self.assertEqual(kwargs["date_column"], "acquired_time")
         self.assertEqual(kwargs["date_from"], "2026-07-06 00:00:00")
 
+    def test_application_filter_uses_category_prefix(self) -> None:
+        kwargs = build_evidence_query_kwargs(application_filter="WhatsApp")
+        self.assertEqual(kwargs["category_prefix"], "WhatsApp")
+
+    def test_whatsapp_attachments_filter(self) -> None:
+        kwargs = build_evidence_query_kwargs(whatsapp_filter="Only Attachments")
+        self.assertIn("category_in", kwargs)
+
     def test_all_filters_combine_simultaneously(self) -> None:
         now = datetime(2026, 7, 6, 12, 0, 0)
         kwargs = build_evidence_query_kwargs(

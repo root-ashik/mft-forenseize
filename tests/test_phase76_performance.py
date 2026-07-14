@@ -122,20 +122,20 @@ class EvidenceViewerPaginationTests(unittest.TestCase):
     def test_query_worker_runs_off_thread_contract(self) -> None:
         repo = MagicMock()
         repo.count.return_value = 2
-        repo.filter.return_value = [{"id": 1}]
+        repo.list_ids.return_value = [1, 2]
+        repo.aggregate_stats.return_value = {"item_count": 2}
         worker = EvidenceQueryWorker(
             repo,
             case_number="CASE-1",
             device_uid="device_1",
             query_kwargs={},
             order_by="acquired_time DESC",
-            limit=500,
-            offset=0,
         )
         finished = []
-        worker.finished.connect(lambda rows, total: finished.append((rows, total)))
+        worker.finished.connect(lambda ids, total, stats: finished.append((ids, total, stats)))
         worker.run()
         self.assertEqual(finished[0][1], 2)
+        self.assertEqual(finished[0][0], [1, 2])
 
 
 if __name__ == "__main__":

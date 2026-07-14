@@ -10,17 +10,21 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 #: Ordered pipeline phases with inclusive (start, end) percent ranges.
+#: Phase 8.3 production bands — preparation 0–5%, connector 5–15%,
+#: ADB 15–75%, hash 75–82%, parser 82–90%, timeline 90–95%, reports 95–100%.
 PIPELINE_PHASE_RANGES: Tuple[Tuple[str, int, int], ...] = (
     ("detect_device", 0, 2),
-    ("read_device_information", 2, 5),
-    ("verify_adb_state", 5, 7),
-    ("discover_storage", 7, 12),
-    ("build_inventory", 12, 18),
-    ("execute_acquisition", 18, 85),
-    ("verify_hashes", 85, 92),
-    ("build_timeline", 92, 96),
-    ("build_trails", 96, 99),
-    ("finalize_case", 99, 100),
+    ("read_device_information", 2, 4),
+    ("verify_adb_state", 4, 5),
+    ("discover_storage", 4, 5),
+    ("build_inventory", 4, 5),
+    ("connector", 5, 15),
+    ("execute_acquisition", 15, 75),
+    ("verify_hashes", 75, 82),
+    ("build_timeline", 90, 95),
+    ("build_trails", 90, 95),
+    ("parser", 82, 90),
+    ("finalize_case", 95, 100),
 )
 
 
@@ -42,6 +46,8 @@ class PipelineProgress:
     current_application: str = ""
     current_artifact: str = ""
     elapsed_seconds: float = 0.0
+    stage_percent: int = 0
+    overall_stage: str = ""
 
     def as_dict(self):
         return {
@@ -61,6 +67,8 @@ class PipelineProgress:
             "current_application": self.current_application,
             "current_artifact": self.current_artifact,
             "elapsed_seconds": self.elapsed_seconds,
+            "stage_percent": self.stage_percent,
+            "overall_stage": self.overall_stage,
         }
 
 
