@@ -10,6 +10,7 @@ the parser already extracted.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from core.messaging.models import Attachment
@@ -46,6 +47,19 @@ class AttachmentManager:
             row = self.evidence_repository.find_by_case_and_path(case_number, device_uid, attachment.source_path)
             if row:
                 return row["id"]
+        if attachment.filename:
+            rows = self.evidence_repository.filter(
+                case_number=case_number,
+                device_uid=device_uid,
+                query=Path(attachment.filename).name,
+                limit=5,
+            )
+            for row in rows:
+                filename = (row.get("filename") or "").lower()
+                path_text = (row.get("path") or row.get("destination_path") or "").lower()
+                target = attachment.filename.lower()
+                if filename == target or target in path_text:
+                    return row["id"]
         return None
 
     def store_attachments(

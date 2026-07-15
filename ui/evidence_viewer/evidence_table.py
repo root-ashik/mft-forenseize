@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QThread, QSize, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QSize, Signal, QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QHeaderView, QTableView
 
@@ -18,7 +18,9 @@ from ui.evidence_viewer.query_builder import (
     short_hash,
 )
 from ui.evidence_viewer.thumbnail_cache import ThumbnailCache
-from ui.evidence_viewer.workers import EvidenceChunkWorker
+from core.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 
 class EvidenceTableModel(QAbstractTableModel):
@@ -31,7 +33,6 @@ class EvidenceTableModel(QAbstractTableModel):
         self._ids: List[int] = []
         self._rows: Dict[int, Dict[str, Any]] = {}
         self._loading_chunks: set[int] = set()
-        self._chunk_thread: Optional[QThread] = None
 
     def columnCount(self, parent=QModelIndex()) -> int:
         return len(TABLE_COLUMNS)
@@ -85,29 +86,27 @@ class EvidenceTableModel(QAbstractTableModel):
         if not missing:
             return
         self._loading_chunks.add(chunk_start)
-        thread = QThread(self)
-        worker = EvidenceChunkWorker(self.repository, missing)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
+        QTimer.singleShot(0, lambda: self._load_chunk(chunk_start, chunk_ids, missing))
 
-        def _done(rows: Dict[int, Dict[str, Any]]) -> None:
-            if rows:
-                top_left = self.index(chunk_start, 0)
-                bottom_right = self.index(min(chunk_start + len(chunk_ids) - 1, len(self._ids) - 1), self.columnCount() - 1)
-                self._rows.update(rows)
-                self.dataChanged.emit(top_left, bottom_right)
-                for record in rows.values():
-                    path = record.get("destination_path") or record.get("path") or ""
-                    self.thumbnail_cache.request(int(record["id"]), path, record.get("sha256", ""))
+    def _load_chunk(self, chunk_start: int, chunk_ids: List[int], missing: List[int]) -> None:
+        try:
+            rows = self.repository.find_many_by_ids(missing)
+            if not rows:
+                return
+            top_left = self.index(chunk_start, 0)
+            bottom_right = self.index(
+                min(chunk_start + len(chunk_ids) - 1, len(self._ids) - 1),
+                self.columnCount() - 1,
+            )
+            self._rows.update(rows)
+            self.dataChanged.emit(top_left, bottom_right)
+            for record in rows.values():
+                path = record.get("destination_path") or record.get("path") or ""
+                self.thumbnail_cache.request(int(record["id"]), path, record.get("sha256", ""))
+        except Exception as exc:
+            logger.exception("Evidence chunk load failed for chunk %s: %s", chunk_start, exc)
+        finally:
             self._loading_chunks.discard(chunk_start)
-            thread.quit()
-
-        worker.finished.connect(_done)
-        worker.failed.connect(lambda _msg: (self._loading_chunks.discard(chunk_start), thread.quit()))
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(thread.deleteLater)
-        thread.start()
 
     def update_thumbnail(self, evidence_id: int, icon: QIcon) -> None:
         try:

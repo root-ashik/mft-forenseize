@@ -155,10 +155,28 @@ class ConversationRepository:
         app_key: Optional[str] = None,
         conversation_type: Optional[str] = None,
         query: Optional[str] = None,
+        *,
+        require_messages: bool = False,
+        exclude_system_only: bool = False,
+        cleared_only: bool = False,
     ) -> int:
         clauses, params = self._build_where(
             case_number=case_number, device_uid=device_uid, app_key=app_key, conversation_type=conversation_type, query=query
         )
+        if cleared_only:
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = conversations.conversation_id "
+                "AND m.message_type != 'system')"
+            )
+        elif require_messages:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = conversations.conversation_id)"
+            )
+        if exclude_system_only and not cleared_only:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = conversations.conversation_id "
+                "AND m.message_type != 'system')"
+            )
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         conn = self._connect()
         try:
@@ -176,6 +194,10 @@ class ConversationRepository:
         query: Optional[str] = None,
         limit: Optional[int] = None,
         offset: Optional[int] = None,
+        *,
+        require_messages: bool = False,
+        exclude_system_only: bool = False,
+        cleared_only: bool = False,
     ) -> List[Dict[str, Any]]:
         """Return conversations enriched with last-message preview and activity timestamp."""
         clauses, params = self._build_where(
@@ -186,7 +208,22 @@ class ConversationRepository:
             query=query,
             table_prefix="c",
         )
+        if cleared_only:
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.conversation_id "
+                "AND m.message_type != 'system')"
+            )
+        elif require_messages:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.conversation_id)"
+            )
+        if exclude_system_only and not cleared_only:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.conversation_id "
+                "AND m.message_type != 'system')"
+            )
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        last_message_filter = "" if cleared_only else " AND message_type != 'system'"
         sql = f"""
             SELECT
                 c.*,
@@ -197,17 +234,23 @@ class ConversationRepository:
                     SELECT COUNT(*)
                     FROM messages m
                     WHERE m.conversation_id = c.conversation_id
-                ) AS message_count
+                      AND m.message_type != 'system'
+                ) AS message_count,
+                (
+                    SELECT COUNT(*)
+                    FROM messages m
+                    WHERE m.conversation_id = c.conversation_id
+                ) AS total_message_count
             FROM conversations c
             LEFT JOIN messages lm ON lm.message_id = (
                 SELECT message_id
                 FROM messages
-                WHERE conversation_id = c.conversation_id
+                WHERE conversation_id = c.conversation_id{last_message_filter}
                 ORDER BY timestamp_utc DESC, message_id DESC
                 LIMIT 1
             )
             {where_sql}
-            ORDER BY COALESCE(lm.timestamp_utc, c.created_time, c.created_at) DESC, c.conversation_id DESC
+            ORDER BY (lm.timestamp_utc IS NULL), COALESCE(lm.timestamp_utc, c.created_time, c.created_at) DESC, c.conversation_id DESC
         """.strip()
         if limit is not None:
             sql += " LIMIT ?"
@@ -246,8 +289,10 @@ class ConversationRepository:
                 clauses.append(f"{prefix}{column} = ?")
                 params.append(value)
         if query:
-            clauses.append(f"{prefix}conversation_name LIKE ?")
-            params.append(f"%{query}%")
+            clauses.append(
+                f"({prefix}conversation_name LIKE ? OR {prefix}external_conversation_id LIKE ?)"
+            )
+            params.extend([f"%{query}%", f"%{query}%"])
         return clauses, params
 
 

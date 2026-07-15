@@ -38,7 +38,14 @@ from core.messaging.parsers.whatsapp_db_reader import (
     normalize_timestamp,
     validate_whatsapp_database,
 )
+from core.messaging.parsers.whatsapp_wal_merge import prepare_wal_merged_database
 from core.messaging.whatsapp_config import DATABASE_FILENAMES, KNOWN_DATABASE_NAMES, iter_active_packages
+from core.messaging.whatsapp_backup_decrypt import (
+    decrypt_whatsapp_backup,
+    decrypted_output_path,
+    is_crypt_backup_path,
+)
+from core.messaging.whatsapp_key_resolver import resolve_backup_key
 
 
 class WhatsAppParser(MessagingParser):
@@ -53,6 +60,8 @@ class WhatsAppParser(MessagingParser):
         sources: List[ParserSource] = []
         search_roots = [
             evidence_root / "whatsapp_databases",
+            evidence_root / "whatsapp_databases" / "decrypted",
+            evidence_root / "whatsapp_chats",
             evidence_root / "whatsapp_media",
             evidence_root,
         ]
@@ -90,24 +99,58 @@ class WhatsAppParser(MessagingParser):
     def validate(self, context: ParserContext, source: ParserSource) -> bool:
         return self.validate_source(context, source).is_valid
 
+    def _try_decrypt_source(self, context: ParserContext, source: ParserSource) -> Optional[Path]:
+        encrypted_path = Path(source.path)
+        if not is_crypt_backup_path(encrypted_path):
+            return None
+
+        evidence_root = Path(context.evidence_root)
+        output_path = decrypted_output_path(encrypted_path, evidence_root)
+        if output_path.exists() and output_path.stat().st_size > 0:
+            return output_path
+
+        key = resolve_backup_key(evidence_root)
+        if key is None:
+            return None
+
+        result = decrypt_whatsapp_backup(encrypted_path, key, output_path)
+        return output_path if result.success else None
+
     def validate_source(self, context: ParserContext, source: ParserSource) -> ParserValidationResult:
         if source.metadata.get("encrypted"):
-            return ParserValidationResult.fail(
-                "Encrypted WhatsApp database cannot be parsed without decryption"
-            )
+            decrypted = self._try_decrypt_source(context, source)
+            if decrypted is None:
+                return ParserValidationResult.fail(
+                    "Encrypted WhatsApp backup — provide the 64-character E2E backup key to decrypt"
+                )
+            return validate_whatsapp_database(str(decrypted))
         return validate_whatsapp_database(source.path)
 
     def parse(self, context: ParserContext, source: ParserSource) -> ParsedMessagingData:
-        validation = self.validate_source(context, source)
+        parse_path = source.path
+        if source.metadata.get("encrypted"):
+            decrypted = self._try_decrypt_source(context, source)
+            if decrypted is None:
+                return ParsedMessagingData(
+                    warnings=["Encrypted WhatsApp backup could not be decrypted — backup key required"]
+                )
+            parse_path = str(decrypted)
+
+        validation = validate_whatsapp_database(parse_path)
         if not validation.is_valid:
             return ParsedMessagingData(warnings=validation.errors)
 
         parsed = ParsedMessagingData(warnings=list(validation.warnings))
         evidence_root = Path(context.evidence_root)
+        seen_message_ids: Set[int] = set()
 
-        with WhatsAppDatabaseReader(source.path) as reader:
+        with WhatsAppDatabaseReader(parse_path) as reader:
             parsed.warnings.extend(reader.warnings)
-            chats = reader.iter_chats()
+            try:
+                chats = reader.iter_chats()
+            except Exception as exc:
+                parsed.warnings.append(f"Chat list query failed, using message fallback: {exc}")
+                chats = reader._chats_from_messages()
 
             for chat in chats:
                 try:
@@ -121,6 +164,12 @@ class WhatsAppParser(MessagingParser):
                     )
                     parsed.conversations.append(parsed_conversation)
                     parsed.timeline_events.extend(chat_timeline)
+                    for message in parsed_conversation.messages:
+                        if message.external_message_id and message.external_message_id.startswith("wa-msg-"):
+                            try:
+                                seen_message_ids.add(int(message.external_message_id.split("-", 2)[-1]))
+                            except ValueError:
+                                continue
                 except Exception as exc:
                     parsed.warnings.append(f"Failed to parse conversation {chat.jid}: {exc}")
 
@@ -129,6 +178,17 @@ class WhatsAppParser(MessagingParser):
                     parsed.timeline_events.append(self._timeline_for_call(call))
                 except Exception as exc:
                     parsed.warnings.append(f"Failed to parse call log entry {call.call_id}: {exc}")
+
+        wal_messages = self._parse_wal_recovered_messages(
+            parse_path,
+            context,
+            source,
+            evidence_root,
+            seen_message_ids,
+            parsed.warnings,
+        )
+        if wal_messages:
+            self._merge_recovered_messages(parsed, wal_messages, parsed.warnings)
 
         return parsed
 
@@ -147,7 +207,7 @@ class WhatsAppParser(MessagingParser):
             device_uid=context.device_uid,
             app_key=self.app_key,
             external_conversation_id=chat.jid,
-            conversation_name=chat.subject or jid_to_profile_id(chat.jid),
+            conversation_name=self._conversation_display_name(chat, reader),
             conversation_type=conversation_type,
             created_time=normalize_timestamp(chat.created_timestamp) if chat.created_timestamp else None,
             evidence_id=source.evidence_id,
@@ -253,6 +313,8 @@ class WhatsAppParser(MessagingParser):
         evidence_root: Path,
         seen_profiles: Set[str],
         participants: List[Participant],
+        *,
+        recovered: bool = False,
     ) -> tuple[Message, List[ParsedTimelineEvent]]:
         timeline_events: List[ParsedTimelineEvent] = []
         sender_profile = self._resolve_sender_profile(reader, row, chat)
@@ -328,6 +390,8 @@ class WhatsAppParser(MessagingParser):
             reply_to_external_id=reply_external_id,
             forwarded=row.forwarded,
             edited=row.edited,
+            deleted=row.deleted,
+            recovered=recovered,
             attachments=attachments,
             reactions=reactions,
             call=call,
@@ -432,6 +496,17 @@ class WhatsAppParser(MessagingParser):
         return CONVERSATION_PRIVATE
 
     @staticmethod
+    def _conversation_display_name(chat: WhatsAppChatRow, reader: WhatsAppDatabaseReader) -> str:
+        if chat.subject:
+            return chat.subject
+        profile = reader.profile_for_jid(chat.jid)
+        if profile:
+            return profile.display_name or profile.push_name or jid_to_profile_id(chat.jid) or chat.jid
+        if chat.last_message_preview and not chat.is_group:
+            return jid_to_profile_id(chat.jid) or chat.jid
+        return jid_to_profile_id(chat.jid) or chat.jid
+
+    @staticmethod
     def _conversation_metadata(chat: WhatsAppChatRow, schema_version: Optional[int]) -> Dict[str, object]:
         metadata: Dict[str, object] = {
             "schema_version": schema_version,
@@ -485,7 +560,91 @@ class WhatsAppParser(MessagingParser):
                 "options": row.poll_options,
                 "votes": row.poll_votes,
             }
+        if row.media_name:
+            metadata["media_name"] = row.media_name
+        if row.media_mime_type:
+            metadata["mime_type"] = row.media_mime_type
+        if row.deleted:
+            metadata["deleted"] = True
+            metadata["revoked"] = True
         return metadata
+
+    def _parse_wal_recovered_messages(
+        self,
+        parse_path: str,
+        context: ParserContext,
+        source: ParserSource,
+        evidence_root: Path,
+        seen_message_ids: Set[int],
+        warnings: List[str],
+    ) -> Dict[str, List[tuple[Message, List[ParsedTimelineEvent]]]]:
+        merged_path, cleanup = prepare_wal_merged_database(parse_path)
+        if merged_path == Path(parse_path):
+            return {}
+        recovered_by_jid: Dict[str, List[tuple[Message, List[ParsedTimelineEvent]]]] = {}
+        try:
+            with WhatsAppDatabaseReader(str(merged_path)) as reader:
+                try:
+                    chats = reader.iter_chats()
+                except Exception as exc:
+                    warnings.append(f"WAL merge chat list failed: {exc}")
+                    chats = reader._chats_from_messages()
+                for chat in chats:
+                    extra_rows = [
+                        row for row in reader.iter_messages_for_chat(chat) if row.message_id not in seen_message_ids
+                    ]
+                    if not extra_rows:
+                        continue
+                    seen_profiles: Set[str] = set()
+                    participants: List[Participant] = []
+                    recovered_messages: List[tuple[Message, List[ParsedTimelineEvent]]] = []
+                    for row in extra_rows:
+                        try:
+                            recovered_messages.append(
+                                self._map_message_row(
+                                    reader,
+                                    row,
+                                    chat,
+                                    evidence_root,
+                                    seen_profiles,
+                                    participants,
+                                    recovered=True,
+                                )
+                            )
+                        except Exception as exc:
+                            warnings.append(
+                                f"Skipped WAL-recovered message {row.message_id} in {chat.jid}: {exc}"
+                            )
+                    if recovered_messages:
+                        recovered_by_jid[chat.jid] = recovered_messages
+                        warnings.append(
+                            f"Recovered {len(recovered_messages)} additional message(s) from WAL for {chat.jid}"
+                        )
+        except Exception as exc:
+            warnings.append(f"WAL merge parsing failed: {exc}")
+        finally:
+            cleanup()
+        return recovered_by_jid
+
+    @staticmethod
+    def _merge_recovered_messages(
+        parsed: ParsedMessagingData,
+        recovered_by_jid: Dict[str, List[tuple[Message, List[ParsedTimelineEvent]]]],
+        warnings: List[str],
+    ) -> None:
+        conversation_map = {
+            conversation.conversation.external_conversation_id: conversation
+            for conversation in parsed.conversations
+            if conversation.conversation.external_conversation_id
+        }
+        for jid, recovered_messages in recovered_by_jid.items():
+            target = conversation_map.get(jid)
+            if target is None:
+                warnings.append(f"WAL messages found for unknown chat {jid}; skipped merge")
+                continue
+            for message, timeline_events in recovered_messages:
+                target.messages.append(message)
+                parsed.timeline_events.extend(timeline_events)
 
     @staticmethod
     def _resolve_sender_profile(reader: WhatsAppDatabaseReader, row: WhatsAppMessageRow, chat: WhatsAppChatRow) -> Optional[str]:
@@ -509,9 +668,24 @@ class WhatsAppParser(MessagingParser):
 
     @staticmethod
     def _map_attachments(row: WhatsAppMessageRow, evidence_root: Path) -> List[Attachment]:
-        if not row.media_name and not row.thumb_image:
+        media_labels = {
+            1: "image.jpg",
+            2: "voice_note.opus",
+            3: "video.mp4",
+            4: "audio.mp3",
+            5: "contact.vcf",
+            9: "document.bin",
+            13: "sticker.webp",
+            20: "call",
+        }
+        if row.media_wa_type == 0 and not row.media_name and not row.thumb_image:
             return []
-        filename = Path(row.media_name).name if row.media_name else "attachment.bin"
+        if row.media_name:
+            filename = Path(row.media_name).name
+        elif row.thumb_image:
+            filename = "thumbnail.jpg"
+        else:
+            filename = media_labels.get(row.media_wa_type, "attachment.bin")
         attachment_type = "voice_note" if row.media_wa_type == 2 else None
         if row.media_wa_type == 8:
             attachment_type = "gif"

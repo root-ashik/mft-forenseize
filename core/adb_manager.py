@@ -28,6 +28,7 @@ from core.utils.adb_config import (
 )
 from core.utils.exceptions import ADBCommandError, ADBError, ADBNotFoundError, ADBTimeoutError
 from core.utils.logger import get_logger
+from core.utils.subprocess_encoding import SUBPROCESS_TEXT_KWARGS
 
 try:
     from core.debug.safe_process import FailureResult, safe_subprocess_run
@@ -94,6 +95,7 @@ class ADBManager:
                 capture_output=True,
                 text=True,
                 timeout=effective_timeout,
+                **SUBPROCESS_TEXT_KWARGS,
             )
         except subprocess.TimeoutExpired as exc:
             logger.error("ADB TIMEOUT after %ss: %s", exc.timeout, command_text)

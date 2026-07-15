@@ -20,7 +20,20 @@ from core.acquisition.whatsapp.artifact_queue import (
     save_checkpoint,
 )
 from core.acquisition.whatsapp.artifact_validator import ValidationResult, validate_acquired_artifact
+from core.acquisition.pipeline_audit import pipeline_audit
 from core.acquisition.whatsapp.discovery import WhatsAppDiscovery
+
+
+_COLLECTING_LABELS = {
+    "media_directory": "Collecting WhatsApp Media",
+    "sqlite_database": "Collecting WhatsApp Databases",
+    "contact_database": "Collecting WhatsApp Databases",
+    "encrypted_backup": "Collecting WhatsApp Backups",
+    "backup_directory": "Collecting WhatsApp Backups",
+    "exported_chat": "Collecting WhatsApp Chat Exports",
+    "wal_file": "Collecting WhatsApp Databases",
+    "shm_file": "Collecting WhatsApp Databases",
+}
 
 
 class WhatsAppAcquisitionEngine:
@@ -47,6 +60,11 @@ class WhatsAppAcquisitionEngine:
         self.ctx.log("INFO", "WhatsApp acquisition engine starting")
         self.ctx.write_log("whatsapp_acquisition", "started")
 
+        pipeline_audit.stage_start(
+            "WhatsApp Discovery",
+            collector="whatsapp_media",
+            application="WhatsApp",
+        )
         discovery = WhatsAppDiscovery(
             self.ctx.run_adb,
             self.ctx.storage_root,
@@ -54,7 +72,12 @@ class WhatsAppAcquisitionEngine:
             diagnostic=self.ctx.diagnostic,
             timeout=self.ctx.discovery_timeout,
             include_business=self.include_business,
+            allow_sandbox_access=(
+                self.ctx.android_profile is not None
+                and getattr(self.ctx.android_profile, "root_state", "") == "ROOTED"
+            ),
         ).discover()
+        pipeline_audit.stage_end("WhatsApp Discovery", detail=f"artifacts={len(discovery.get('artifacts') or [])}")
 
         queue = build_queue_from_discovery(discovery)
         checkpoint = load_checkpoint(self.ctx.device_root)
@@ -67,6 +90,13 @@ class WhatsAppAcquisitionEngine:
         pending_items = [item for item in queue if item.status == STATUS_PENDING]
         total_pending = len(pending_items)
 
+        pipeline_audit.stage_start(
+            "WhatsApp Acquisition",
+            collector="whatsapp_media",
+            application="WhatsApp",
+            detail=f"pending={total_pending}",
+        )
+        self._emit_collecting_message("Collecting WhatsApp Media")
         for index, item in enumerate(queue, start=1):
             if self.resume and item.artifact_id in completed_map:
                 cached = completed_map[item.artifact_id]
@@ -107,6 +137,12 @@ class WhatsAppAcquisitionEngine:
             completed_map[item.artifact_id] = item.to_dict()
             save_checkpoint(self.ctx.device_root, {"completed": completed_map, "updated_at": datetime.now().isoformat()})
             self._emit_progress(item, index, len(queue), completed=True)
+
+        pipeline_audit.stage_end(
+            "WhatsApp Acquisition",
+            status="success" if self._completed_files else "partial",
+            detail=f"acquired={self._completed_files}",
+        )
 
         summary = build_acquisition_summary(
             queue,
@@ -173,6 +209,17 @@ class WhatsAppAcquisitionEngine:
             evidence_registered=item.evidence_id is not None,
         )
 
+    def _emit_collecting_message(self, message: str) -> None:
+        from core.acquisition.collector_trace import collector_trace
+
+        collector_trace.touch_activity(message=message)
+        emit = self.ctx.emit_acquisition_message or self.ctx.emit_pipeline_message
+        if emit is not None:
+            try:
+                emit(message)
+            except Exception:
+                pass
+
     def _emit_progress(
         self,
         item: QueueItem,
@@ -182,6 +229,9 @@ class WhatsAppAcquisitionEngine:
         resumed: bool = False,
         completed: bool = False,
     ) -> None:
+        label = _COLLECTING_LABELS.get(item.artifact_type)
+        if label:
+            self._emit_collecting_message(label)
         if self.progress_callback is None:
             return
         elapsed = perf_counter() - self._start_time

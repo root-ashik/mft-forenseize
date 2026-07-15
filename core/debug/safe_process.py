@@ -8,6 +8,8 @@ import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, TypeVar
 
+from core.utils.subprocess_encoding import SUBPROCESS_TEXT_KWARGS
+
 T = TypeVar("T")
 
 
@@ -54,7 +56,10 @@ def safe_subprocess_run(
 
     start = perf_counter()
     try:
-        result = subprocess.run(args, timeout=timeout, text=text, capture_output=capture_output)
+        run_kwargs: dict = {"timeout": timeout, "text": text, "capture_output": capture_output}
+        if text:
+            run_kwargs.update(SUBPROCESS_TEXT_KWARGS)
+        result = subprocess.run(args, **run_kwargs)
         elapsed = perf_counter() - start
         if result.returncode != 0:
             return FailureResult.fail(

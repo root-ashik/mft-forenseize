@@ -89,6 +89,19 @@ class CategoryTreePanel(QFrame):
             app_item.setData(0, Qt.UserRole, {"scope": "category", "category_prefix": app})
             device_item.addChild(app_item)
             for sub in MESSAGING_SUBCATEGORIES:
+                if sub == "Chats":
+                    count = category_counts.get(f"{app} Chats", 0) + category_counts.get(f"{app} Databases", 0)
+                    if app_total == 0:
+                        continue
+                    child = QTreeWidgetItem([f"{sub} ({count:,})"])
+                    child.setData(
+                        0,
+                        Qt.UserRole,
+                        {"scope": "category", "category_in": [f"{app} Chats", f"{app} Databases"]},
+                    )
+                    app_item.addChild(child)
+                    continue
+
                 category_name = f"{app} {sub}"
                 count = category_counts.get(category_name, 0)
                 if count == 0 and sub not in {"Images", "Videos", "Audio", "Documents", "Databases"}:
@@ -112,7 +125,11 @@ class CategoryTreePanel(QFrame):
         known = set(GENERIC_CATEGORIES)
         for app in MESSAGING_APPLICATIONS:
             for sub in MESSAGING_SUBCATEGORIES:
-                known.add(f"{app} {sub}")
+                if sub == "Chats":
+                    known.add(f"{app} Chats")
+                    known.add(f"{app} Databases")
+                else:
+                    known.add(f"{app} {sub}")
         for category, count in sorted(category_counts.items()):
             if count == 0 or category in known:
                 continue

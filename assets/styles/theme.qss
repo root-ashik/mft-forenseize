@@ -330,3 +330,54 @@ QGroupBox::title {
     padding: 0px 6px;
     color: #A5B4C7;
 }
+
+QWidget#chat-background {
+    background-color: #0B141A;
+}
+
+QScrollArea#chat-scroll {
+    background-color: #0B141A;
+    border: 1px solid #17395C;
+    border-radius: 12px;
+}
+
+QFrame#chat-bubble-in {
+    background-color: #202C33;
+    border: 1px solid #2A3942;
+    border-radius: 12px;
+    border-top-left-radius: 4px;
+}
+
+QFrame#chat-bubble-out {
+    background-color: #005C4B;
+    border: 1px solid #0A7A62;
+    border-radius: 12px;
+    border-top-right-radius: 4px;
+}
+
+QFrame#chat-bubble-system {
+    background-color: transparent;
+    border: none;
+}
+
+QLabel#chat-sender {
+    color: #53BDEB;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QLabel#chat-body {
+    color: #E9EDEF;
+    font-size: 13px;
+}
+
+QLabel#chat-time {
+    color: #8696A0;
+    font-size: 10px;
+}
+
+QFrame#chat-bubble-system QLabel#chat-body {
+    color: #8696A0;
+    font-size: 11px;
+    font-style: italic;
+}

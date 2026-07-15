@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
+    QSplitter,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -70,7 +72,11 @@ class ImagePreviewWidget(QWidget):
         self.fullscreen_btn.clicked.connect(self._toggle_fullscreen)
 
     def set_navigation_records(self, records: List[Dict[str, Any]], current: Dict[str, Any]) -> None:
-        self._records = [r for r in records if EvidenceClassifier.detect_file_kind(r.get("path", "")) == "image"]
+        self._records = [
+            r
+            for r in records
+            if EvidenceClassifier.detect_file_kind(r.get("path", "")).lower() == "image"
+        ]
         try:
             self._index = next(i for i, r in enumerate(self._records) if r.get("id") == current.get("id"))
         except StopIteration:
@@ -140,11 +146,12 @@ class ImagePreviewWidget(QWidget):
 
 
 class PreviewPanel(QFrame):
-    """Right pane — metadata + content preview."""
+    """Right pane — metadata + content preview with adjustable split."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("card")
+        self.setMinimumWidth(260)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
@@ -159,20 +166,34 @@ class PreviewPanel(QFrame):
         layout.addWidget(self.status_label)
 
         meta_box = QGroupBox("Metadata")
-        meta_layout = QVBoxLayout(meta_box)
+        meta_box.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        meta_scroll = QScrollArea()
+        meta_scroll.setWidgetResizable(True)
+        meta_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        meta_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        meta_inner = QWidget()
+        meta_layout = QVBoxLayout(meta_inner)
+        meta_layout.setContentsMargins(0, 0, 0, 0)
         self.meta_labels = {
             key: QLabel(f"{key}: —")
             for key in ("Filename", "Application", "Category", "Size", "SHA256", "Status", "Parser Ready")
         }
         for label in self.meta_labels.values():
             label.setWordWrap(True)
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             meta_layout.addWidget(label)
-        layout.addWidget(meta_box)
+        meta_scroll.setWidget(meta_inner)
+        meta_box_layout = QVBoxLayout(meta_box)
+        meta_box_layout.setContentsMargins(8, 8, 8, 8)
+        meta_box_layout.addWidget(meta_scroll)
 
         self.stack = QStackedWidget()
+        self.stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.stack.setMinimumHeight(120)
         self.placeholder = QLabel("Preview not available for this file type.")
-        self.placeholder.setAlignment(Qt.AlignCenter)
+        self.placeholder.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.placeholder.setWordWrap(True)
+        self.placeholder.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
         self.image_preview = ImagePreviewWidget()
         self.text_preview = QTextEdit()
@@ -184,11 +205,20 @@ class PreviewPanel(QFrame):
         self.stack.addWidget(self.image_preview)
         self.stack.addWidget(self.text_preview)
         self.stack.addWidget(self.sqlite_table)
-        layout.addWidget(self.stack, stretch=1)
+
+        self._preview_splitter = QSplitter(Qt.Orientation.Vertical)
+        self._preview_splitter.setChildrenCollapsible(False)
+        self._preview_splitter.setHandleWidth(6)
+        self._preview_splitter.addWidget(meta_box)
+        self._preview_splitter.addWidget(self.stack)
+        self._preview_splitter.setStretchFactor(0, 0)
+        self._preview_splitter.setStretchFactor(1, 1)
+        self._preview_splitter.setSizes([240, 360])
+        layout.addWidget(self._preview_splitter, stretch=1)
 
     def show_record(self, record: Dict[str, Any], *, image_neighbors: Optional[List[Dict[str, Any]]] = None) -> None:
         path = Path(record.get("destination_path") or record.get("path") or "")
-        kind = detect_file_kind(path)
+        kind = detect_file_kind(path).lower()
         self.status_label.setText(path.name or "Unknown file")
         self._fill_metadata(record)
 
@@ -218,6 +248,13 @@ class PreviewPanel(QFrame):
             return
 
         self.placeholder.setText(self._metadata_only_text(record))
+        self.stack.setCurrentWidget(self.placeholder)
+
+    def show_info_message(self, message: str) -> None:
+        self.status_label.setText("Information")
+        for label in self.meta_labels.values():
+            label.setText("—")
+        self.placeholder.setText(message)
         self.stack.setCurrentWidget(self.placeholder)
 
     def _fill_metadata(self, record: Dict[str, Any]) -> None:

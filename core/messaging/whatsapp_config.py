@@ -9,7 +9,11 @@ one-line activation change.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Iterator, List, Tuple
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from core.android.android_profile import AndroidProfile
+    from core.android.storage_profiles import StorageLayout
 
 
 @dataclass(frozen=True)
@@ -100,10 +104,41 @@ def media_candidate_paths(storage_root: str, package: WhatsAppPackageConfig, sub
     return tuple(ordered)
 
 
-def artifact_targets(storage_root: str, package: WhatsAppPackageConfig) -> List[WhatsAppArtifactTarget]:
+from core.messaging.targets_api import normalize_artifact_targets_args
+
+
+def artifact_targets(
+    package_or_storage_root: WhatsAppPackageConfig | str,
+    package: Optional[WhatsAppPackageConfig] = None,
+    *,
+    android_profile: Optional["AndroidProfile"] = None,
+    storage_layout: Optional["StorageLayout"] = None,
+    capability_report: Optional[Dict[str, object]] = None,
+    **_ignored: object,
+) -> List[WhatsAppArtifactTarget]:
     """Build best-effort remote artifact targets for one package."""
+    storage_root, pkg_config = normalize_artifact_targets_args(
+        package_or_storage_root,
+        package,
+        android_profile=android_profile,
+        storage_layout=storage_layout,
+        capability_report=capability_report,  # type: ignore[arg-type]
+    )
+    if android_profile is not None and storage_layout is not None:
+        from core.android.manufacturer_profiles import resolve_manufacturer_profile
+        from core.android.path_providers import WhatsAppPathProvider
+
+        manufacturer = resolve_manufacturer_profile(android_profile.manufacturer, android_profile.brand)
+        return WhatsAppPathProvider(android_profile, storage_layout, manufacturer).artifact_targets(
+            pkg_config,
+            android_profile=android_profile,
+            storage_layout=storage_layout,
+            capability_report=capability_report,
+        )
+
     root = storage_root.rstrip("/")
-    pkg = package.package_name
+    pkg = pkg_config.package_name
+    package = pkg_config
     media_root = f"{root}/Android/media/{pkg}/{package.media_folder_name}"
     legacy_media_root = f"{root}/{package.media_folder_name}"
 
@@ -149,8 +184,23 @@ def artifact_targets(storage_root: str, package: WhatsAppPackageConfig) -> List[
             remote_paths=(
                 f"{root}/WhatsApp",
                 f"{root}/WhatsApp Business",
+                f"{root}/Download/WhatsApp",
+                f"{root}/Documents/WhatsApp",
                 f"{root}/Android/media/{pkg}/Backups",
+                f"{media_root}/Backups",
+                f"{media_root}/Backups/com.whatsapp",
+                f"{media_root}/Databases",
             ),
             evidence_subfolder="whatsapp_documents",
+        ),
+        WhatsAppArtifactTarget(
+            key=f"{pkg}.exports",
+            label=f"{package.display_name} Chat Exports",
+            remote_paths=(
+                f"{root}/Download/WhatsApp",
+                f"{root}/Documents/WhatsApp",
+                f"{root}/Download",
+            ),
+            evidence_subfolder="whatsapp_chats",
         ),
     ]

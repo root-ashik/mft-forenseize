@@ -5,11 +5,18 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 
 
-class WeightedProgressCalculator:
-    """Map stage-level byte/file weights into a smooth 0–100 execute-acquisition band."""
+from core.acquisition.progress_engine import PRODUCTION_STAGE_RANGES
 
-    EXECUTE_START = 15
-    EXECUTE_END = 75
+
+def _adb_band() -> tuple[int, int]:
+    for name, start, end in PRODUCTION_STAGE_RANGES:
+        if name == "adb_acquisition":
+            return start, end
+    return 15, 75
+
+
+class WeightedProgressCalculator:
+    """Map stage-level byte/file weights into a smooth execute-acquisition band."""
 
     def __init__(self, discovery_summary: Optional[Dict[str, Any]] = None) -> None:
         self._stage_weights: Dict[str, float] = {}
@@ -17,6 +24,7 @@ class WeightedProgressCalculator:
         self._completed_weight = 0.0
         self._current_stage: str = ""
         self._intra_fraction = 0.0
+        self.EXECUTE_START, self.EXECUTE_END = _adb_band()
 
         if discovery_summary:
             for stage, info in discovery_summary.items():

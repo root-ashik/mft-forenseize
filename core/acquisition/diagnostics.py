@@ -57,6 +57,12 @@ class AcquisitionDiagnosticsCollector:
         self.current_stage = stage
         self.current_application = application or stage
         self.current_artifact = artifact
+        try:
+            from core.acquisition.collector_trace import collector_trace
+
+            collector_trace.touch_activity(artifact=artifact, message=stage)
+        except Exception:
+            pass
 
     def begin_stage(self, stage_name: str, stage_label: str) -> None:
         self._active_timers[stage_name] = perf_counter()

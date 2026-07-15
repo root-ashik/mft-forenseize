@@ -25,7 +25,12 @@ class TelegramCollector(BaseCollector):
     def get_remote_roots(self) -> List[str]:
         roots: List[str] = []
         for package in iter_active_packages():
-            for target in artifact_targets(self.ctx.storage_root, package):
+            for target in artifact_targets(
+                self.ctx.storage_root,
+                package,
+                android_profile=self.ctx.android_profile,
+                storage_layout=self.ctx.storage_layout,
+            ):
                 roots.extend(target.remote_paths)
         return roots
 
@@ -36,7 +41,12 @@ class TelegramCollector(BaseCollector):
 
         for package in iter_active_packages():
             package_result: Dict[str, Any] = {"package_name": package.package_name, "artifacts": {}}
-            for target in artifact_targets(self.ctx.storage_root, package):
+            for target in artifact_targets(
+                self.ctx.storage_root,
+                package,
+                android_profile=self.ctx.android_profile,
+                storage_layout=self.ctx.storage_layout,
+            ):
                 artifact_result = self._collect_artifact_target(target, package.package_name)
                 package_result["artifacts"][target.key] = artifact_result
                 discovery["artifacts"][target.key] = artifact_result

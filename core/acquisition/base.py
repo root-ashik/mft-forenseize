@@ -14,8 +14,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from time import perf_counter
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 
+if TYPE_CHECKING:
+    from core.android.android_profile import AndroidProfile
+    from core.android.storage_profiles import StorageLayout
+    from core.acquisition.path_probe import PathProbeCache
+
+from core.acquisition.adb_safety import cap_adb_timeout
 from core.acquisition.shell_utils import (
     FAILURE_MISSING,
     FAILURE_SANDBOX_RESTRICTED,
@@ -58,6 +64,12 @@ class CollectorContext:
     #: Resolved once per acquisition by ``discovery.discover_storage_root``
     #: instead of every collector hardcoding ``/storage/emulated/0``.
     storage_root: str = DEFAULT_STORAGE_ROOT
+    #: Phase 10.1: universal Android profile built before acquisition planning.
+    android_profile: Optional["AndroidProfile"] = None
+    #: Phase 10.1: dynamically discovered storage volumes and standard folders.
+    storage_layout: Optional["StorageLayout"] = None
+    #: Cached path probes shared across discovery, inventory, and collectors.
+    path_probe: Optional["PathProbeCache"] = None
     #: Populated by the pre-acquisition discovery pass and reused by the
     #: pull step, so the device is only scanned once per remote root.
     discovered_files: Dict[str, List[str]] = field(default_factory=dict)
@@ -90,6 +102,10 @@ class CollectorContext:
     report_artifact_diagnostic: Optional[Callable[[Dict[str, Any]], None]] = None
     #: Phase 7.9: update live progress context (stage, application, artifact).
     set_progress_context: Optional[Callable[[str, str, str], None]] = None
+    #: Emit live pipeline messages during collector acquisition (e.g. Collecting WhatsApp Media).
+    emit_pipeline_message: Optional[Callable[[str], None]] = None
+    #: Emit live messages during the acquisition stage (15–75% band).
+    emit_acquisition_message: Optional[Callable[[str], None]] = None
 
 
 class BaseCollector:
@@ -112,6 +128,9 @@ class BaseCollector:
 
     def safe_collect(self) -> Dict[str, Any]:
         """Run :meth:`collect` and never raise — return partial results on failure."""
+        from core.acquisition.collector_trace import collector_trace
+
+        collector_trace.enter_collector(self.name, self.label)
         try:
             from core.debug.context import runtime_context
             from core.debug.watchdog import acquisition_watchdog
@@ -119,14 +138,16 @@ class BaseCollector:
             runtime_context.update(current_collector=self.name, current_application=self.label)
             acquisition_watchdog.stage_start("Acquisition", detail=f"Collector {self.label}")
             self.ctx.log("INFO", f"Collector start: {self.label}")
-            self.ctx.diagnostic("INFO", f"COLLECTOR START: {self.name}")
+            self.ctx.diagnostic("INFO", f"COLLECTOR ENTER: {self.name}")
             result = self.collect()
             if isinstance(result, dict) and result.get("status") == "error":
                 acquisition_watchdog.stage_end("Acquisition", detail=f"{self.label} partial", status="partial")
-                self.ctx.diagnostic("INFO", f"COLLECTOR END: {self.name} status=partial")
+                self.ctx.diagnostic("INFO", f"COLLECTOR EXIT: {self.name} status=partial")
+                collector_trace.exit_collector(self.name, status="partial")
                 return {**result, "status": "partial", "collector_failed": True}
             acquisition_watchdog.stage_end("Acquisition", detail=self.label, status="success")
-            self.ctx.diagnostic("INFO", f"COLLECTOR END: {self.name} status=success")
+            self.ctx.diagnostic("INFO", f"COLLECTOR EXIT: {self.name} status=success")
+            collector_trace.exit_collector(self.name, status="success")
             return result
         except Exception as exc:
             reason = normalize_failure_reason(classify_adb_failure(exc), self.name)
@@ -137,9 +158,10 @@ class BaseCollector:
                 from core.debug.watchdog import acquisition_watchdog
 
                 acquisition_watchdog.stage_end("Acquisition", detail=f"{self.label} failed", status="error")
-                self.ctx.diagnostic("INFO", f"COLLECTOR END: {self.name} status=collector_failed")
+                self.ctx.diagnostic("INFO", f"COLLECTOR EXIT: {self.name} status=collector_failed")
             except Exception:
                 pass
+            collector_trace.exit_collector(self.name, status="error")
             if self.ctx.report_artifact_skipped is not None:
                 try:
                     self.ctx.report_artifact_skipped(self.name, reason, self.name)
@@ -407,8 +429,18 @@ class BaseCollector:
                     except Exception:
                         pass
                 pull_start = perf_counter()
+                pull_timeout = cap_adb_timeout(self.ctx.pull_timeout)
+                if not run_shell_path_exists(self.ctx.run_adb, remote_file, pull_timeout):
+                    reason = FAILURE_MISSING
+                    self.ctx.diagnostic("INFO", f"Missing: {remote_file}")
+                    if self.ctx.report_file_failed is not None:
+                        try:
+                            self.ctx.report_file_failed(remote_file, reason)
+                        except Exception:
+                            pass
+                    continue
                 try:
-                    self.ctx.run_adb(["pull", remote_file, str(local_file)], timeout=self.ctx.pull_timeout)
+                    self.ctx.run_adb(["pull", remote_file, str(local_file)], timeout=pull_timeout)
                 except Exception as exc:
                     reason = normalize_failure_reason(classify_adb_failure(exc, remote_file), remote_file)
                     level = log_level_for_failure(reason)

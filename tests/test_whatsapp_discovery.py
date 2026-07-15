@@ -168,6 +168,46 @@ class WhatsAppDiscoveryTests(unittest.TestCase):
         )
         self.assertIn("com.whatsapp.w4b", contact_db["path"])
 
+    def test_export_directories_are_discovered(self) -> None:
+        adb = _WhatsAppDiscoveryADB(
+            existing_paths={"/storage/emulated/0/Download/WhatsApp"}
+        )
+        report = WhatsAppDiscovery(adb.run_adb, "/storage/emulated/0", timeout=5).discover()
+        exports = [
+            item for item in report["artifacts"]
+            if item["artifact_type"] == "exported_chat"
+        ]
+        self.assertGreater(len(exports), 0)
+        self.assertTrue(any(item["path"].endswith("Download/WhatsApp") for item in exports))
+
+    def test_modern_databases_directory_candidate_is_probed(self) -> None:
+        path = "/storage/emulated/0/Android/media/com.whatsapp/WhatsApp/Databases"
+        adb = _WhatsAppDiscoveryADB(existing_paths={path})
+        report = WhatsAppDiscovery(adb.run_adb, "/storage/emulated/0", timeout=5).discover()
+        matches = [
+            item for item in report["artifacts"]
+            if item["artifact_type"] == "backup_directory" and item["path"] == path
+        ]
+        self.assertEqual(len(matches), 1)
+        self.assertTrue(matches[0]["accessible"])
+
+    def test_rooted_device_probes_sandbox_msgstore(self) -> None:
+        adb = _WhatsAppDiscoveryADB(
+            existing_paths={"/data/data/com.whatsapp/databases/msgstore.db"}
+        )
+        report = WhatsAppDiscovery(
+            adb.run_adb,
+            "/storage/emulated/0",
+            timeout=5,
+            allow_sandbox_access=True,
+        ).discover()
+        sandbox_db = next(
+            item for item in report["artifacts"]
+            if item["path"] == "/data/data/com.whatsapp/databases/msgstore.db"
+        )
+        self.assertTrue(sandbox_db["exists"])
+        self.assertTrue(sandbox_db["accessible"])
+
     def test_discovery_logs_every_probe(self) -> None:
         adb = _WhatsAppDiscoveryADB(
             existing_paths={"/storage/emulated/0/WhatsApp/Media/WhatsApp Images"}

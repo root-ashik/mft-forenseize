@@ -107,8 +107,13 @@ class EvidenceViewer(QMainWindow):
 
         self._query_thread: Optional[QThread] = None
         self._query_worker: Optional[EvidenceQueryWorker] = None
+        self._conversation_viewer = None
 
         self._build_ui()
+        self._load_data()
+
+    def reload_evidence(self) -> None:
+        """Reload evidence database state without restarting the application."""
         self._load_data()
 
     def _thumbnail_cache_root(self) -> Path:
@@ -174,6 +179,12 @@ class EvidenceViewer(QMainWindow):
 
         self.refresh_btn = QPushButton("Refresh")
         self.refresh_btn.clicked.connect(self._load_data)
+        self.conversations_btn = QPushButton("Conversations")
+        self.conversations_btn.clicked.connect(self._open_conversations)
+        self.whatsapp_key_btn = QPushButton("WhatsApp Key")
+        self.whatsapp_key_btn.clicked.connect(self._enter_whatsapp_key)
+        layout.addWidget(self.whatsapp_key_btn)
+        layout.addWidget(self.conversations_btn)
         layout.addWidget(self.refresh_btn)
         return header
 
@@ -221,6 +232,8 @@ class EvidenceViewer(QMainWindow):
         layout.addWidget(self.filter_toolbar)
 
         splitter = QSplitter(Qt.Horizontal, page)
+        splitter.setHandleWidth(6)
+        splitter.setChildrenCollapsible(False)
         self.category_panel = CategoryTreePanel(page)
         self.category_panel.set_scope_handler(self._on_scope_changed)
         splitter.addWidget(self.category_panel)
@@ -315,9 +328,11 @@ class EvidenceViewer(QMainWindow):
         )
 
     def _current_query(self) -> tuple[Dict[str, Any], str]:
-        state = self.filter_toolbar.filter_state()
+        state = dict(self.filter_toolbar.filter_state())
+        sort_field = state.pop("sort_field")
+        sort_order = state.pop("sort_order")
         kwargs = build_evidence_query_kwargs(scope=self.selected_scope, **state)
-        order_by = resolve_sort_order_by(state["sort_field"], state["sort_order"])
+        order_by = resolve_sort_order_by(sort_field, sort_order)
         return kwargs, order_by
 
     def _schedule_filter(self) -> None:
@@ -359,6 +374,108 @@ class EvidenceViewer(QMainWindow):
         self.thumbnail_cache.clear()
         self.evidence_table.set_evidence_ids(ids)
         self._update_status_bar(selected_count=len(self.evidence_table.selected_records()))
+        scope = self.selected_scope or {}
+        if total == 0 and scope.get("category_in"):
+            categories = scope.get("category_in") or []
+            if any("Chats" in category for category in categories):
+                self.preview_panel.show_info_message(
+                    "No WhatsApp chat data was acquired for this device.\n\n"
+                    "For Option A (local backup) on a non-root device:\n"
+                    "1. WhatsApp → Settings → Chats → Chat backup → Back Up\n"
+                    "2. Save the 64-character E2E backup key from WhatsApp settings\n"
+                    "3. Re-run acquisition, then open Conversations and enter the key\n\n"
+                    "MFT-Pro will decrypt the backup and load all chats. Root is not required."
+                )
+
+    def _enter_whatsapp_key(self) -> None:
+        from ui.whatsapp_backup_prepare import prompt_whatsapp_backup_key, save_hex_key, device_root_from_evidence, evidence_root_for_device
+        from ui.whatsapp_prepare_worker import run_whatsapp_prepare_async
+
+        if not self.case_number:
+            QMessageBox.warning(self, "WhatsApp Key", "No case is loaded.")
+            return
+
+        evidence_root = evidence_root_for_device(self.case_number, self.device_uid or "")
+        if evidence_root is None:
+            QMessageBox.warning(self, "WhatsApp Key", "Evidence folder not found for this device.")
+            return
+
+        hex_key = prompt_whatsapp_backup_key(self)
+        if not hex_key:
+            return
+
+        save_hex_key(device_root_from_evidence(evidence_root), hex_key)
+        self.conversations_btn.setEnabled(False)
+        self.whatsapp_key_btn.setEnabled(False)
+
+        def _on_done(ready: bool, message: str) -> None:
+            self.conversations_btn.setEnabled(True)
+            self.whatsapp_key_btn.setEnabled(True)
+            if not ready and message:
+                QMessageBox.information(self, "WhatsApp Backup", message)
+                return
+            QMessageBox.information(
+                self,
+                "WhatsApp Backup",
+                "Backup key saved and chats prepared.\n\nClick Conversations to view chats.",
+            )
+
+        run_whatsapp_prepare_async(
+            self,
+            case_number=self.case_number,
+            device_uid=self.device_uid or "",
+            db_path=self._db_path,
+            on_complete=_on_done,
+            progress_title="WhatsApp Backup",
+            force_parse=True,
+        )
+
+    def _open_conversations(self) -> None:
+        from ui.conversation_viewer import ConversationViewer
+        from ui.whatsapp_prepare_worker import run_whatsapp_prepare_async
+
+        if not self.case_number:
+            QMessageBox.warning(self, "Conversations", "No case is loaded.")
+            return
+
+        self.conversations_btn.setEnabled(False)
+        self.whatsapp_key_btn.setEnabled(False)
+
+        def _on_prepared(ready: bool, message: str) -> None:
+            self.conversations_btn.setEnabled(True)
+            self.whatsapp_key_btn.setEnabled(True)
+            if not ready:
+                if message:
+                    QMessageBox.information(self, "WhatsApp Backup", message)
+                return
+            self._show_conversation_viewer()
+
+        if not run_whatsapp_prepare_async(
+            self,
+            case_number=self.case_number,
+            device_uid=self.device_uid or "",
+            db_path=self._db_path,
+            on_complete=_on_prepared,
+            progress_title="Loading Conversations",
+        ):
+            self.conversations_btn.setEnabled(True)
+            self.whatsapp_key_btn.setEnabled(True)
+
+    def _show_conversation_viewer(self) -> None:
+        from ui.conversation_viewer import ConversationViewer
+
+        if self._conversation_viewer is not None and self._conversation_viewer.isVisible():
+            self._conversation_viewer.raise_()
+            self._conversation_viewer.activateWindow()
+            return
+        self._conversation_viewer = ConversationViewer(
+            case_number=self.case_number,
+            device_uid=self.device_uid,
+            db_path=self._db_path,
+        )
+        self._conversation_viewer.show()
+        self._conversation_viewer.raise_()
+        self._conversation_viewer.activateWindow()
 
     def _on_query_failed(self, message: str) -> None:
         QMessageBox.warning(self, "Evidence Query Failed", message)

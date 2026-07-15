@@ -55,8 +55,19 @@ class WhatsAppConversationBuilder:
         parsed = ParsedMessagingData()
         db_path = Path(artifact.path)
         if is_encrypted_whatsapp_db(db_path):
-            parsed.warnings.append("Encrypted database skipped — decryption not assumed")
-            return parsed
+            from core.messaging.whatsapp_backup_decrypt import decrypt_whatsapp_backup, decrypted_output_path
+            from core.messaging.whatsapp_key_resolver import resolve_backup_key
+
+            key = resolve_backup_key(self.evidence_root)
+            if key is None:
+                parsed.warnings.append("Encrypted database skipped — backup key required")
+                return parsed
+            output = decrypted_output_path(db_path, self.evidence_root)
+            decrypt_result = decrypt_whatsapp_backup(db_path, key, output)
+            if not decrypt_result.success:
+                parsed.warnings.append(decrypt_result.error or "Encrypted database decryption failed")
+                return parsed
+            db_path = output
 
         validation = validate_whatsapp_database(db_path)
         if not validation.is_valid:

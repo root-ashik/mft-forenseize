@@ -162,6 +162,7 @@ class MessageRepository:
         query: Optional[str] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        exclude_message_types: Optional[List[str]] = None,
     ) -> Tuple[List[str], List[Any]]:
         equality_filters: Dict[str, Any] = {
             "case_number": case_number,
@@ -215,6 +216,11 @@ class MessageRepository:
             clauses.append("body LIKE ?")
             params.append(f"%{query}%")
 
+        if exclude_message_types:
+            placeholders = ", ".join("?" for _ in exclude_message_types)
+            clauses.append(f"message_type NOT IN ({placeholders})")
+            params.extend(exclude_message_types)
+
         return clauses, params
 
     def filter(
@@ -235,6 +241,7 @@ class MessageRepository:
         query: Optional[str] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        exclude_message_types: Optional[List[str]] = None,
         limit: Optional[int] = None,
         offset: Optional[int] = None,
         order_by: str = _DEFAULT_MESSAGE_ORDER_BY,
@@ -257,6 +264,7 @@ class MessageRepository:
             query=query,
             date_from=date_from,
             date_to=date_to,
+            exclude_message_types=exclude_message_types,
         )
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM messages {where_sql} ORDER BY {self._safe_order_by(order_by)}".strip()
@@ -292,6 +300,7 @@ class MessageRepository:
         query: Optional[str] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        exclude_message_types: Optional[List[str]] = None,
     ) -> int:
         clauses, params = self._build_where(
             case_number=case_number,
@@ -310,6 +319,7 @@ class MessageRepository:
             query=query,
             date_from=date_from,
             date_to=date_to,
+            exclude_message_types=exclude_message_types,
         )
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         conn = self._connect()

@@ -39,6 +39,7 @@ class ProgressTelemetry:
     transferred_files: int = 0
     overall_stage: str = ""
     stage_percent: int = 0
+    last_completed_collector: str = ""
 
     def as_dict(self) -> Dict[str, Any]:
         return asdict(self)

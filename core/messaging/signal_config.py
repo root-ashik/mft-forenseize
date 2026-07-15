@@ -8,7 +8,13 @@ defined here but inactive; collectors and parsers iterate
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Iterator, List, Tuple
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple
+
+from core.messaging.targets_api import normalize_artifact_targets_args
+
+if TYPE_CHECKING:
+    from core.android.android_profile import AndroidProfile
+    from core.android.storage_profiles import StorageLayout
 
 
 @dataclass(frozen=True)
@@ -75,9 +81,37 @@ def iter_active_packages() -> Iterator[SignalPackageConfig]:
             yield config
 
 
-def artifact_targets(storage_root: str, package: SignalPackageConfig) -> List[SignalArtifactTarget]:
+def artifact_targets(
+    package_or_storage_root: SignalPackageConfig | str,
+    package: Optional[SignalPackageConfig] = None,
+    *,
+    android_profile: Optional["AndroidProfile"] = None,
+    storage_layout: Optional["StorageLayout"] = None,
+    capability_report: Optional[Dict[str, object]] = None,
+    **_ignored: object,
+) -> List[SignalArtifactTarget]:
     """Build best-effort remote artifact targets for one package."""
+    storage_root, pkg_config = normalize_artifact_targets_args(
+        package_or_storage_root,
+        package,
+        android_profile=android_profile,
+        storage_layout=storage_layout,
+        capability_report=capability_report,  # type: ignore[arg-type]
+    )
+    if android_profile is not None and storage_layout is not None:
+        from core.android.manufacturer_profiles import resolve_manufacturer_profile
+        from core.android.path_providers import SignalPathProvider
+
+        manufacturer = resolve_manufacturer_profile(android_profile.manufacturer, android_profile.brand)
+        return SignalPathProvider(android_profile, storage_layout, manufacturer).artifact_targets(
+            pkg_config,
+            android_profile=android_profile,
+            storage_layout=storage_layout,
+            capability_report=capability_report,
+        )
+
     root = storage_root.rstrip("/")
+    package = pkg_config
     pkg = package.package_name
     media_root = f"{root}/Android/media/{pkg}/{package.media_folder_name}"
     legacy_media_root = f"{root}/{package.media_folder_name}"

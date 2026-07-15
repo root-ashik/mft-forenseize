@@ -17,7 +17,19 @@ from core.acquisition.progress_engine import ProductionProgressEngine
 from core.acquisition.scheduler import AcquisitionSchedule, AcquisitionScheduler
 from core.acquisition.state import STATE_FILENAME, AcquisitionState
 
+from core.acquisition.pipeline_audit import pipeline_audit
+
 CHECKPOINT_FILENAME = "acquisition_checkpoint.json"
+
+STAGE_LABELS = {
+    "case_preparation": "Case Preparation",
+    "device_validation": "Device Validation",
+    "connector": "Connector",
+    "adb_acquisition": "ADB Acquisition",
+    "evidence_registration": "Evidence Registration",
+    "parser": "Parser",
+    "reports": "Reports",
+}
 
 PRODUCTION_PIPELINE_STAGES: tuple = (
     "case_preparation",
@@ -102,8 +114,10 @@ class ProductionStagePipeline:
                 payload={"resumed": True},
             )
 
+        label = STAGE_LABELS.get(stage, stage.replace("_", " ").title())
+        pipeline_audit.stage_start(label, detail=stage)
         self.progress_engine.set_stage(stage, fraction=0.0)
-        self.emit_progress(stage=stage, fraction=0.0, message=f"Starting {stage.replace('_', ' ')}")
+        self.emit_progress(stage=stage, fraction=0.0, message=f"Starting {label}")
         state.mark_stage(stage, "running")
         state.save(self.device_root / STATE_FILENAME)
         start = perf_counter()
@@ -126,6 +140,7 @@ class ProductionStagePipeline:
             self.diagnostic("WARNING", f"Pipeline stage {stage} failed: {exc}")
             self.log("INFO", f"Continuing after {stage} failure")
 
+        pipeline_audit.stage_end(label, status=result.status, detail=result.reason or stage)
         self.progress_engine.set_stage(stage, fraction=1.0)
         self.emit_progress(stage=stage, fraction=1.0, message=f"Completed {stage.replace('_', ' ')}")
         self.mark_complete(stage, result, state)

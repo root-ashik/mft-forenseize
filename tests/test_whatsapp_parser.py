@@ -195,6 +195,7 @@ class WhatsAppParserTests(unittest.TestCase):
         encrypted_source = next(source for source in sources if "crypt14" in source.path)
         result = self.parser.validate_source(self._context(), encrypted_source)
         self.assertFalse(result.is_valid)
+        self.assertTrue(any("backup key" in err.lower() for err in result.errors))
 
     def test_conversation_participant_and_message_parsing(self) -> None:
         self._prepare_db()

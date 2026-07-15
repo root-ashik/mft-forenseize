@@ -28,6 +28,7 @@ GENERIC_CATEGORIES: Tuple[str, ...] = (
 
 # Subcategories under each messaging application
 MESSAGING_SUBCATEGORIES: Tuple[str, ...] = (
+    "Chats",
     "Images",
     "Videos",
     "Audio",

@@ -48,6 +48,7 @@ class PipelineProgress:
     elapsed_seconds: float = 0.0
     stage_percent: int = 0
     overall_stage: str = ""
+    last_completed_collector: str = ""
 
     def as_dict(self):
         return {
@@ -69,6 +70,7 @@ class PipelineProgress:
             "elapsed_seconds": self.elapsed_seconds,
             "stage_percent": self.stage_percent,
             "overall_stage": self.overall_stage,
+            "last_completed_collector": self.last_completed_collector,
         }
 
 

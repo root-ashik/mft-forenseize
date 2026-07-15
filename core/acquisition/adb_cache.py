@@ -22,6 +22,10 @@ class ADBCacheSnapshot:
     sandbox_restricted: bool = False
     accessible_paths: Dict[str, bool] = field(default_factory=dict)
     packages_loaded: bool = False
+    getprop: Dict[str, str] = field(default_factory=dict)
+    mount_output: str = ""
+    users_output: str = ""
+    storage_output: str = ""
 
 
 class ADBCache:
@@ -78,6 +82,46 @@ class ADBCache:
         packages = self.load_installed_packages(timeout=timeout)
         return package in packages
 
+    def get_property(self, key: str, timeout: Optional[int] = None) -> str:
+        if key in self.snapshot.getprop:
+            return self.snapshot.getprop[key]
+        try:
+            value = (self.run(["shell", "getprop", key], timeout=timeout) or "").strip()
+            self.snapshot.getprop[key] = value
+            return value
+        except Exception:
+            self.snapshot.getprop[key] = ""
+            return ""
+
+    def load_mount(self, timeout: Optional[int] = None) -> str:
+        if self.snapshot.mount_output:
+            return self.snapshot.mount_output
+        try:
+            self.snapshot.mount_output = self.run(["shell", "mount"], timeout=timeout) or ""
+        except Exception:
+            self.snapshot.mount_output = ""
+        return self.snapshot.mount_output
+
+    def load_users(self, timeout: Optional[int] = None) -> str:
+        if self.snapshot.users_output:
+            return self.snapshot.users_output
+        try:
+            self.snapshot.users_output = self.run(["shell", "pm", "list", "users"], timeout=timeout) or ""
+        except Exception:
+            self.snapshot.users_output = ""
+        return self.snapshot.users_output
+
+    def load_external_storage(self, timeout: Optional[int] = None) -> str:
+        if self.snapshot.storage_output:
+            return self.snapshot.storage_output
+        try:
+            self.snapshot.storage_output = (
+                self.run(["shell", "echo", "$EXTERNAL_STORAGE"], timeout=timeout) or ""
+            ).strip()
+        except Exception:
+            self.snapshot.storage_output = ""
+        return self.snapshot.storage_output
+
     def probe_path_once(self, path: str, exists_fn: Callable[[str], bool]) -> bool:
         if path in self.snapshot.accessible_paths:
             return self.snapshot.accessible_paths[path]
@@ -110,5 +154,11 @@ class ADBCache:
         if parts[:2] == ["shell", "which"]:
             return True
         if parts[:3] == ["shell", "settings", "get"]:
+            return True
+        if parts[:2] == ["shell", "mount"]:
+            return True
+        if parts[:3] == ["shell", "pm", "list"] and "users" in parts:
+            return True
+        if parts[:3] == ["shell", "echo", "$EXTERNAL_STORAGE"]:
             return True
         return False

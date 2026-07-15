@@ -55,7 +55,14 @@ MEDIA_DIRECTORY_LABELS: Tuple[str, ...] = MEDIA_SUBFOLDERS + (
 
 BACKUP_DIRECTORY_PATHS: Tuple[str, ...] = (
     "Backups",
+    "Backups/com.whatsapp",
     "Databases",
+)
+
+EXPORT_DIRECTORY_PATHS: Tuple[str, ...] = (
+    "Download/WhatsApp",
+    "Documents/WhatsApp",
+    "Download",
 )
 
 
@@ -145,6 +152,7 @@ class WhatsAppDiscovery:
         diagnostic: Optional[Callable[..., str]] = None,
         timeout: int = 30,
         include_business: bool = True,
+        allow_sandbox_access: bool = False,
     ) -> None:
         self.run_adb = run_adb
         self.storage_root = storage_root.rstrip("/")
@@ -152,6 +160,7 @@ class WhatsAppDiscovery:
         self.diagnostic = diagnostic or (lambda *args, **kwargs: "")
         self.timeout = timeout
         self.include_business = include_business
+        self.allow_sandbox_access = allow_sandbox_access
         self._discovery_log: List[str] = []
 
     def discover(self) -> Dict[str, Any]:
@@ -211,6 +220,7 @@ class WhatsAppDiscovery:
         candidates.extend(self._contact_database_candidates(package))
         candidates.extend(self._media_directory_candidates(package))
         candidates.extend(self._backup_directory_candidates(package))
+        candidates.extend(self._export_directory_candidates(package))
         return candidates
 
     def _database_candidates(self, package: WhatsAppPackageConfig) -> List[DiscoveredArtifact]:
@@ -320,6 +330,7 @@ class WhatsAppDiscovery:
             f"{self.storage_root}/WhatsApp",
             f"{self.storage_root}/{package.media_folder_name}",
             f"{self.storage_root}/Android/media/{package.package_name}",
+            f"{self.storage_root}/Android/media/{package.package_name}/{package.media_folder_name}",
         ]
         for root in roots:
             for suffix in BACKUP_DIRECTORY_PATHS:
@@ -333,6 +344,23 @@ class WhatsAppDiscovery:
                         app_key=package.app_key,
                     )
                 )
+        return artifacts
+
+    def _export_directory_candidates(self, package: WhatsAppPackageConfig) -> List[DiscoveredArtifact]:
+        """Probe user-accessible folders where WhatsApp chat exports (.txt) are saved."""
+        artifacts: List[DiscoveredArtifact] = []
+        for suffix in EXPORT_DIRECTORY_PATHS:
+            path = f"{self.storage_root.rstrip('/')}/{suffix}"
+            artifacts.append(
+                DiscoveredArtifact(
+                    artifact_name="Chat Exports",
+                    artifact_type="exported_chat",
+                    path=path,
+                    package_name=package.package_name,
+                    app_key=package.app_key,
+                    notes="WhatsApp exported chat transcripts",
+                )
+            )
         return artifacts
 
     def _database_bases(self, package: WhatsAppPackageConfig) -> Tuple[str, ...]:
@@ -349,7 +377,7 @@ class WhatsAppDiscovery:
         self._record(f"Probing {candidate.artifact_type}: {candidate.path}")
         self.diagnostic("INFO", f"WHATSAPP DISCOVERY START: {candidate.path}")
 
-        if is_sandbox_path(candidate.path):
+        if is_sandbox_path(candidate.path) and not self.allow_sandbox_access:
             result = replace(
                 candidate,
                 exists=False,

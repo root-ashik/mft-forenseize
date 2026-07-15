@@ -228,6 +228,7 @@ class ExtractionManager:
                         transferred_files=progress.files_done,
                         overall_stage=getattr(progress, "overall_stage", "") or progress.phase,
                         stage_percent=getattr(progress, "stage_percent", 0),
+                        last_completed_collector=getattr(progress, "last_completed_collector", ""),
                     )
                 )
             except Exception:
@@ -437,12 +438,15 @@ class ExtractionManager:
     def scan_capabilities(
         self,
         investigation_type: str = DEFAULT_INVESTIGATION_TYPE,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """Non-destructive capability scan (Phase 7.7 wizard)."""
         report = run_capability_scan(
             self.engine.run_adb,
             investigation_type=investigation_type,
             timeout=DISCOVERY_TIMEOUT,
+            device_root=self.device_root,
+            progress_callback=progress_callback,
         )
         write_capability_report(self.device_root, report)
         return report
@@ -509,6 +513,7 @@ class ExtractionManager:
         self.connector_manager.finalize_workflow(engine_result, acquisition_status)
 
         self._write_evidence_index()
+        self._emit_progress(98, "Building acquisition summary…")
         evidence_root = self.device_root / "evidence"
         self._diagnostic("INFO", f"SUMMARY START: evidence_root={evidence_root}")
         files_acquired = sum(1 for item in evidence_root.rglob("*") if item.is_file()) if evidence_root.exists() else 0

@@ -79,6 +79,7 @@ class WhatsAppMessageRow:
     status: Optional[int]
     sender_jid: Optional[str] = None
     edited: bool = False
+    deleted: bool = False
     starred: bool = False
     frequently_forwarded: bool = False
     view_once: bool = False
@@ -262,6 +263,37 @@ class WhatsAppDatabaseReader:
         self._jid_profiles = self.load_jid_profiles()
         self._reactions_by_message = self.load_reactions_by_message()
         self._polls_by_message = self.load_polls_by_message()
+        self._revoked_message_ids = self.load_revoked_message_ids()
+        self._media_by_message = self.load_message_media_map()
+
+    def load_message_media_map(self) -> Dict[int, Dict[str, Optional[str]]]:
+        """Map message row id -> media path/mime from ``message_media`` table."""
+        if "message_media" not in self._tables:
+            return {}
+        columns = self._column_names("message_media")
+        key_col = next((c for c in ("message_row_id", "message_id", "msg_id") if c in columns), None)
+        if not key_col:
+            return {}
+        path_columns = [c for c in ("file_path", "media_path", "path", "file_name", "name") if c in columns]
+        mime_col = next((c for c in ("mime_type", "mimetype") if c in columns), None)
+        if not path_columns:
+            return {}
+        path_expr = path_columns[0] if len(path_columns) == 1 else f"COALESCE({', '.join(f'mm.{c}' for c in path_columns)})"
+        select_parts = [f"mm.{key_col} AS message_id", f"{path_expr} AS media_path"]
+        if mime_col:
+            select_parts.append(f"mm.{mime_col} AS mime_type")
+        query = f"SELECT {', '.join(select_parts)} FROM message_media mm WHERE mm.{key_col} IS NOT NULL"
+        mapping: Dict[int, Dict[str, Optional[str]]] = {}
+        try:
+            for row in self._conn.execute(query).fetchall():
+                message_id = int(row["message_id"])
+                mapping[message_id] = {
+                    "media_path": row["media_path"],
+                    "mime_type": row["mime_type"] if "mime_type" in row.keys() else None,
+                }
+        except sqlite3.Error:
+            return {}
+        return mapping
 
     @property
     def schema_version(self) -> Optional[int]:
@@ -299,6 +331,56 @@ class WhatsAppDatabaseReader:
         if column in self._column_names(table):
             return f"COALESCE({table}.{column}, 0)"
         return default
+
+    def _message_body_expression(self, table: str = "message") -> str:
+        """Return a SQL expression for message text across schema versions."""
+        candidates = [
+            column
+            for column in ("data", "text_data", "message_text", "body")
+            if column in self._column_names(table)
+        ]
+        if not candidates:
+            return "NULL"
+        if len(candidates) == 1:
+            return f"{table}.{candidates[0]}"
+        parts = ", ".join(f"{table}.{column}" for column in candidates)
+        return f"COALESCE({parts})"
+
+    def _media_wa_type_expression(self, table: str = "message") -> str:
+        """Return a SQL expression for message media/type across schema versions."""
+        candidates = [
+            column
+            for column in ("media_wa_type", "message_type")
+            if column in self._column_names(table)
+        ]
+        if not candidates:
+            return "0"
+        if len(candidates) == 1:
+            return f"COALESCE({table}.{candidates[0]}, 0)"
+        parts = ", ".join(f"{table}.{column}" for column in candidates)
+        return f"COALESCE({parts}, 0)"
+
+    def _jid_table_value_sql(self, alias: str = "jid") -> Optional[str]:
+        columns = self._column_names(alias) if alias in self._tables else set()
+        if "raw_string" in columns:
+            return f"{alias}.raw_string"
+        if "user" in columns and "server" in columns:
+            return f"{alias}.user || '@' || {alias}.server"
+        if "user" in columns:
+            return f"{alias}.user"
+        return None
+
+    def _chat_from_clause_and_jid_sql(self) -> Optional[tuple[str, str]]:
+        """Return (jid_sql_expression, from_clause) for listing chats."""
+        if "jid_row_id" in self._chat_columns and "jid" in self._tables:
+            jid_expr = self._jid_table_value_sql("jid")
+            if jid_expr:
+                return jid_expr, "FROM chat LEFT JOIN jid ON chat.jid_row_id = jid._id"
+        if "jid" in self._chat_columns:
+            return "chat.jid", "FROM chat"
+        if "chat_jid" in self._chat_columns:
+            return "chat.chat_jid", "FROM chat"
+        return None
 
     def load_jid_profiles(self) -> Dict[str, WhatsAppJidProfile]:
         if "jid" not in self._tables:
@@ -353,9 +435,13 @@ class WhatsAppDatabaseReader:
         columns = self._column_names(table)
         message_col = "message_row_id" if "message_row_id" in columns else ("message_id" if "message_id" in columns else None)
         reaction_col = "reaction" if "reaction" in columns else ("emoji" if "emoji" in columns else None)
-        sender_col = "sender_jid" if "sender_jid" in columns else ("reactor_jid" if "reactor_jid" in columns else "jid")
+        sender_col = None
+        for candidate in ("sender_jid", "reactor_jid", "jid"):
+            if candidate in columns:
+                sender_col = candidate
+                break
         timestamp_col = "timestamp" if "timestamp" in columns else None
-        if not message_col or not reaction_col:
+        if not message_col or not reaction_col or not sender_col:
             return {}
         select = [
             f"{message_col} AS message_id",
@@ -433,47 +519,33 @@ class WhatsAppDatabaseReader:
         community_expr = self._bool_column("chat", "is_community", "0")
         parent_expr = self._optional_select("chat", "parent_group_jid", "NULL")
 
-        if "jid_row_id" in self._chat_columns and "jid" in self._tables:
-            query = f"""
-                SELECT chat._id AS chat_id,
-                       jid.user || '@' || jid.server AS jid,
-                       chat.subject AS subject,
-                       chat.created_timestamp AS created_timestamp,
-                       {desc_expr} AS description,
-                       {archived_expr} AS archived,
-                       {pinned_expr} AS pinned,
-                       {muted_expr} AS muted,
-                       {unread_expr} AS unread_count,
-                       {sort_expr} AS last_activity,
-                       {owner_expr} AS group_creator_jid,
-                       {invite_expr} AS invite_link,
-                       {community_expr} AS is_community,
-                       {parent_expr} AS parent_community_jid
-                FROM chat
-                LEFT JOIN jid ON chat.jid_row_id = jid._id
-            """
-        elif "jid" in self._chat_columns:
-            query = f"""
-                SELECT chat._id AS chat_id,
-                       chat.jid AS jid,
-                       chat.subject AS subject,
-                       chat.created_timestamp AS created_timestamp,
-                       {desc_expr} AS description,
-                       {archived_expr} AS archived,
-                       {pinned_expr} AS pinned,
-                       {muted_expr} AS muted,
-                       {unread_expr} AS unread_count,
-                       {sort_expr} AS last_activity,
-                       {owner_expr} AS group_creator_jid,
-                       {invite_expr} AS invite_link,
-                       {community_expr} AS is_community,
-                       {parent_expr} AS parent_community_jid
-                FROM chat
-            """
-        else:
+        chat_source = self._chat_from_clause_and_jid_sql()
+        if chat_source is None:
             return self._chats_from_messages()
 
-        rows = self._conn.execute(query).fetchall()
+        jid_expr, from_clause = chat_source
+        query = f"""
+                SELECT chat._id AS chat_id,
+                       {jid_expr} AS jid,
+                       {self._optional_select("chat", "subject", "NULL")} AS subject,
+                       {self._optional_select("chat", "created_timestamp", "NULL")} AS created_timestamp,
+                       {desc_expr} AS description,
+                       {archived_expr} AS archived,
+                       {pinned_expr} AS pinned,
+                       {muted_expr} AS muted,
+                       {unread_expr} AS unread_count,
+                       {sort_expr} AS last_activity,
+                       {owner_expr} AS group_creator_jid,
+                       {invite_expr} AS invite_link,
+                       {community_expr} AS is_community,
+                       {parent_expr} AS parent_community_jid
+                {from_clause}
+            """
+
+        try:
+            rows = self._conn.execute(query).fetchall()
+        except sqlite3.Error:
+            return self._chats_from_messages()
         chats: List[WhatsAppChatRow] = []
         for row in rows:
             jid = row["jid"]
@@ -508,19 +580,24 @@ class WhatsAppDatabaseReader:
             return None, None
         sender_col = "remote_resource" if "remote_resource" in self._message_columns else None
         sender_select = f", {sender_col} AS sender_jid" if sender_col else ""
-        row = self._conn.execute(
-            f"""
-            SELECT data, media_caption{sender_select}
-            FROM message
-            WHERE chat_row_id = ?
-            ORDER BY timestamp DESC, _id DESC
-            LIMIT 1
-            """,
-            (chat_id,),
-        ).fetchone()
+        body_expr = self._message_body_expression()
+        caption_expr = self._optional_select("message", "media_caption", "NULL")
+        try:
+            row = self._conn.execute(
+                f"""
+                SELECT {body_expr} AS body, {caption_expr} AS media_caption{sender_select}
+                FROM message
+                WHERE chat_row_id = ?
+                ORDER BY timestamp DESC, _id DESC
+                LIMIT 1
+                """,
+                (chat_id,),
+            ).fetchone()
+        except sqlite3.Error:
+            return None, None
         if not row:
             return None, None
-        preview = row["media_caption"] or row["data"]
+        preview = row["media_caption"] or row["body"]
         sender = row["sender_jid"] if sender_col else None
         return preview, sender
 
@@ -587,16 +664,16 @@ class WhatsAppDatabaseReader:
             self._optional_select("message", "chat_row_id", "NULL") + " AS chat_id",
             self._optional_select("message", "key_remote_jid", "NULL") + " AS remote_jid",
             f"COALESCE({from_me_column}, 0) AS from_me",
-            "data AS body",
+            self._message_body_expression() + " AS body",
             "timestamp AS timestamp_raw",
-            "COALESCE(media_wa_type, 0) AS media_wa_type",
+            self._media_wa_type_expression() + " AS media_wa_type",
             self._optional_select("message", "media_name", "NULL") + " AS media_name",
             self._optional_select("message", "media_mime_type", "NULL") + " AS media_mime_type",
             self._optional_select("message", "media_caption", "NULL") + " AS media_caption",
             self._optional_select("message", "latitude", "NULL") + " AS latitude",
             self._optional_select("message", "longitude", "NULL") + " AS longitude",
             self._optional_select("message", "quoted_row_id", "NULL") + " AS quote_row_id",
-            "COALESCE(forwarded, 0) AS forwarded",
+            self._bool_column("message", "forwarded") + " AS forwarded",
             self._optional_select("message", "status", "NULL") + " AS status",
             self._optional_select("message", "remote_resource", "NULL") + " AS sender_jid",
             self._bool_column("message", "starred") + " AS starred",
@@ -633,6 +710,11 @@ class WhatsAppDatabaseReader:
                 poll = self._polls_by_message.get(message_id, {})
                 reactions = self._reactions_by_message.get(message_id, [])
                 contact_fields = self._parse_contact_fields(row["vcard_data"] if "vcard_data" in row.keys() else None)
+                media_info = self._media_by_message.get(message_id, {})
+                media_name = row["media_name"] or media_info.get("media_path")
+                if media_name and ("/" in str(media_name) or "\\" in str(media_name)):
+                    media_name = Path(str(media_name).replace("\\", "/")).name
+                media_mime = row["media_mime_type"] or media_info.get("mime_type")
                 messages.append(
                     WhatsAppMessageRow(
                         message_id=message_id,
@@ -642,8 +724,8 @@ class WhatsAppDatabaseReader:
                         body=row["body"],
                         timestamp_raw=row["timestamp_raw"],
                         media_wa_type=int(row["media_wa_type"] or 0),
-                        media_name=row["media_name"],
-                        media_mime_type=row["media_mime_type"],
+                        media_name=media_name,
+                        media_mime_type=media_mime,
                         media_caption=row["media_caption"],
                         latitude=row["latitude"],
                         longitude=row["longitude"],
@@ -652,6 +734,7 @@ class WhatsAppDatabaseReader:
                         status=row["status"],
                         sender_jid=row["sender_jid"],
                         edited=bool(row["edited"]) if "edited" in row.keys() else False,
+                        deleted=message_id in self._revoked_message_ids,
                         starred=bool(row["starred"]) if "starred" in row.keys() else False,
                         frequently_forwarded=bool(row["forwarded_score"]) if "forwarded_score" in row.keys() else False,
                         view_once=bool(row["view_once"]) if "view_once" in row.keys() else False,
@@ -701,6 +784,17 @@ class WhatsAppDatabaseReader:
                 fields["email"] = line.split(":", 1)[-1].strip()
         return fields
 
+    def load_revoked_message_ids(self) -> Set[int]:
+        """Message row ids flagged as deleted/revoked in WhatsApp metadata tables."""
+        revoked: Set[int] = set()
+        if "message_revoked" in self._tables:
+            for row in self._conn.execute("SELECT message_row_id FROM message_revoked").fetchall():
+                try:
+                    revoked.add(int(row[0]))
+                except (TypeError, ValueError):
+                    continue
+        return revoked
+
     def reactions_for_message(self, message_id: int) -> List[WhatsAppReactionRow]:
         return list(self._reactions_by_message.get(message_id, []))
 
@@ -748,21 +842,33 @@ class WhatsAppDatabaseReader:
         if "call_log" not in self._tables:
             return []
         columns = self._column_names("call_log")
+        jid_expr = None
+        for candidate in ("jid", "chat_jid", "key_remote_jid"):
+            if candidate in columns:
+                jid_expr = candidate
+                break
+        if jid_expr is None:
+            return []
         video_column = "video_call" if "video_call" in columns else "0"
         duration_column = "duration" if "duration" in columns else "NULL"
         result_column = "result" if "result" in columns else "NULL"
+        from_me_column = "from_me" if "from_me" in columns else "0"
+        timestamp_column = "timestamp" if "timestamp" in columns else "NULL"
         query = f"""
             SELECT _id AS call_id,
-                   jid,
-                   COALESCE(from_me, 0) AS from_me,
-                   timestamp AS timestamp_raw,
+                   {jid_expr} AS jid,
+                   COALESCE({from_me_column}, 0) AS from_me,
+                   {timestamp_column} AS timestamp_raw,
                    COALESCE({video_column}, 0) AS video_call,
                    {duration_column} AS duration_seconds,
                    {result_column} AS call_result
             FROM call_log
             ORDER BY timestamp ASC
         """
-        rows = self._conn.execute(query).fetchall()
+        try:
+            rows = self._conn.execute(query).fetchall()
+        except sqlite3.Error:
+            return []
         return [
             WhatsAppCallRow(
                 call_id=int(row["call_id"]),

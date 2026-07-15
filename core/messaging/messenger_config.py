@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Iterator, List, Tuple
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple
+
+from core.messaging.targets_api import normalize_artifact_targets_args
+
+if TYPE_CHECKING:
+    from core.android.android_profile import AndroidProfile
+    from core.android.storage_profiles import StorageLayout
 
 
 @dataclass(frozen=True)
@@ -62,7 +68,22 @@ def iter_active_packages() -> Iterator[MessengerPackageConfig]:
             yield config
 
 
-def artifact_targets(storage_root: str, package: MessengerPackageConfig) -> List[MessengerArtifactTarget]:
+def artifact_targets(
+    package_or_storage_root: MessengerPackageConfig | str,
+    package: Optional[MessengerPackageConfig] = None,
+    *,
+    android_profile: Optional["AndroidProfile"] = None,
+    storage_layout: Optional["StorageLayout"] = None,
+    capability_report: Optional[Dict[str, object]] = None,
+    **_ignored: object,
+) -> List[MessengerArtifactTarget]:
+    storage_root, package = normalize_artifact_targets_args(
+        package_or_storage_root,
+        package,
+        android_profile=android_profile,
+        storage_layout=storage_layout,
+        capability_report=capability_report,  # type: ignore[arg-type]
+    )
     root = storage_root.rstrip("/")
     pkg = package.package_name
     media_root = f"{root}/Android/media/{pkg}/{package.media_folder_name}"

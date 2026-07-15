@@ -204,6 +204,16 @@ class ConversationViewerSeedTests(unittest.TestCase):
 
 
 class ConversationViewerWidgetTests(unittest.TestCase):
+    def _wait_for_conversations(self, viewer: ConversationViewer, timeout_ms: int = 5000) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        thread = viewer._conversation_load_thread
+        if thread is not None and thread.isRunning():
+            thread.wait(timeout_ms)
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -270,9 +280,10 @@ class ConversationViewerWidgetTests(unittest.TestCase):
             db_path=self.db_path,
             focus_conversation_id=self.conversation_id,
         )
+        self._wait_for_conversations(viewer)
         self.assertGreater(viewer.conversation_tree.topLevelItemCount(), 0)
         self.assertIsNotNone(viewer._selected_conversation)
-        self.assertGreater(viewer.messages_table.rowCount(), 0)
+        self.assertGreater(viewer.chat_messages_layout.count(), 1)
 
     def test_evidence_navigation_opens_existing_viewer(self) -> None:
         service = ConversationViewerService(self.db_path)
@@ -297,8 +308,9 @@ class ConversationViewerWidgetTests(unittest.TestCase):
             db_path=self.db_path,
             focus_conversation_id=self.conversation_id,
         )
-        viewer.messages_table.selectRow(0)
-        viewer._on_message_selected()
+        self._wait_for_conversations(viewer)
+        viewer._selected_conversation = ConversationViewerService(self.db_path).get_conversation(self.conversation_id)
+        viewer._on_chat_bubble_selected(message)
         with patch("ui.conversation_viewer.TimelineViewer", autospec=True) as viewer_cls:
             viewer._open_selected_timeline_event()
         viewer_cls.assert_called_once()

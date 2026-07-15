@@ -22,6 +22,19 @@ from core.debug.crash_handler import install_crash_handlers
 from core.debug.safe_ui import install_qt_exception_hook
 
 
+def _warn_missing_whatsapp_decrypt_deps() -> None:
+    try:
+        from core.messaging.whatsapp_backup_decrypt import missing_decrypt_dependencies
+
+        message = missing_decrypt_dependencies()
+        if message:
+            from core.utils.logger import get_logger
+
+            get_logger(__name__).warning("WhatsApp decrypt dependencies missing at startup")
+    except Exception:
+        pass
+
+
 def apply_global_theme(app):
     theme_path = Path(__file__).resolve().parent / "assets" / "styles" / "theme.qss"
     if theme_path.exists():
@@ -188,7 +201,9 @@ class MFTProApp(QMainWindow):
 
 def main():
     install_crash_handlers()
+    _warn_missing_whatsapp_decrypt_deps()
     app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(True)
     install_qt_exception_hook()
     apply_global_theme(app)
 

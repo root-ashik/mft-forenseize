@@ -45,7 +45,36 @@ class ConversationViewerService:
         query: Optional[str] = None,
         limit: Optional[int] = None,
         offset: Optional[int] = None,
+        *,
+        require_messages: bool = False,
+        exclude_system_only: bool = False,
+        cleared_only: bool = False,
+        include_cleared: bool = False,
     ) -> List[Dict[str, Any]]:
+        if include_cleared:
+            active = self.conversation_repository.list_summaries(
+                case_number=case_number,
+                device_uid=device_uid,
+                app_key=app_key,
+                conversation_type=conversation_type,
+                query=query,
+                limit=limit,
+                offset=offset,
+                require_messages=True,
+                exclude_system_only=True,
+            )
+            cleared_limit = 2000 if limit is None else max(limit, 500)
+            cleared = self.conversation_repository.list_summaries(
+                case_number=case_number,
+                device_uid=device_uid,
+                app_key=app_key,
+                conversation_type=conversation_type,
+                query=query,
+                limit=cleared_limit,
+                cleared_only=True,
+            )
+            seen = {row["conversation_id"] for row in active}
+            return active + [row for row in cleared if row["conversation_id"] not in seen]
         return self.conversation_repository.list_summaries(
             case_number=case_number,
             device_uid=device_uid,
@@ -54,6 +83,9 @@ class ConversationViewerService:
             query=query,
             limit=limit,
             offset=offset,
+            require_messages=require_messages,
+            exclude_system_only=exclude_system_only,
+            cleared_only=cleared_only,
         )
 
     def count_conversations(
@@ -63,13 +95,40 @@ class ConversationViewerService:
         app_key: Optional[str] = None,
         conversation_type: Optional[str] = None,
         query: Optional[str] = None,
+        *,
+        require_messages: bool = False,
+        exclude_system_only: bool = False,
+        cleared_only: bool = False,
+        include_cleared: bool = False,
     ) -> int:
+        if include_cleared:
+            active = self.conversation_repository.count(
+                case_number=case_number,
+                device_uid=device_uid,
+                app_key=app_key,
+                conversation_type=conversation_type,
+                query=query,
+                require_messages=True,
+                exclude_system_only=True,
+            )
+            cleared = self.conversation_repository.count(
+                case_number=case_number,
+                device_uid=device_uid,
+                app_key=app_key,
+                conversation_type=conversation_type,
+                query=query,
+                cleared_only=True,
+            )
+            return active + cleared
         return self.conversation_repository.count(
             case_number=case_number,
             device_uid=device_uid,
             app_key=app_key,
             conversation_type=conversation_type,
             query=query,
+            require_messages=require_messages,
+            exclude_system_only=exclude_system_only,
+            cleared_only=cleared_only,
         )
 
     def get_conversation(self, conversation_id: int) -> Optional[Dict[str, Any]]:

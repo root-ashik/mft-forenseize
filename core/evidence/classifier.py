@@ -33,7 +33,7 @@ class EvidenceExtensions:
 
     IMAGE = frozenset({"jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "heic", "heif"})
     VIDEO = frozenset({"mp4", "mov", "avi", "mkv", "m4v", "3gp", "webm"})
-    AUDIO = frozenset({"mp3", "wav", "m4a", "aac", "flac", "ogg", "amr"})
+    AUDIO = frozenset({"mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "amr"})
     DOCUMENT = frozenset({"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "odt", "ods", "odp"})
     TEXT = frozenset({"txt", "log", "json", "csv", "xml", "md", "html", "htm"})
     DATABASE = frozenset({"db", "sqlite", "sqlite3", "db3", "sql"})
@@ -101,6 +101,8 @@ class EvidenceClassifier:
         if "device_info" in path_text or "device_information" in path_text:
             return "Device Information", "device_information"
         if "whatsapp" in source_text or "com.whatsapp" in source_text or "whatsapp" in path_text:
+            if "whatsapp_chats" in path_text or "/chats/" in path_text:
+                return "WhatsApp Chats", "whatsapp_chats"
             if suffix in ext.IMAGE or mime.startswith("image/"):
                 return "WhatsApp Images", "whatsapp_images"
             if suffix in ext.VIDEO or mime.startswith("video/"):
@@ -217,6 +219,8 @@ class EvidenceClassifier:
         normalized_path = str(path or "").lower()
 
         if "whatsapp" in normalized_path:
+            if "whatsapp_chats" in normalized_path or "/chats/" in normalized_path:
+                return "WhatsApp Chats"
             if suffix in ext.IMAGE:
                 return "WhatsApp Images"
             if suffix in ext.VIDEO:

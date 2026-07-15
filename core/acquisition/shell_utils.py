@@ -108,9 +108,11 @@ def run_shell_find_files(
     run_adb: Callable[..., str],
     path: str,
     timeout: int,
+    *,
+    allow_sandbox_access: bool = False,
 ) -> Tuple[List[str], Optional[str]]:
     """List files under ``path``; return ``(files, failure_reason)``."""
-    if is_sandbox_path(path):
+    if is_sandbox_path(path) and not allow_sandbox_access:
         return [], FAILURE_SANDBOX_RESTRICTED
 
     if not run_shell_path_exists(run_adb, path, timeout):

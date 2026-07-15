@@ -3,6 +3,11 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+coverage.xml
 
 # Virtual environments
 .venv/
@@ -12,11 +17,26 @@ env/
 # MFT-Pro runtime data (case evidence must never be committed)
 cases/
 database/*.db
+database/*.db-*
 logs/
 config/settings.json
+*.log
+
+# Local scratch / debug scripts
+_tmp_*.py
+_tmp_*.txt
+_tmp_*.out
 
 # Editor/OS noise
 .vscode/
 .idea/
 Thumbs.db
 .DS_Store
+*.swp
+*.swo
+*~
+
+# Build artifacts
+dist/
+build/
+*.spec

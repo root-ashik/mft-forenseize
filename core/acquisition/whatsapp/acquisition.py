@@ -16,6 +16,7 @@ from core.acquisition.shell_utils import (
     is_sandbox_path,
     log_level_for_failure,
     normalize_failure_reason,
+    quote_shell_path,
     run_shell_find_files,
     run_shell_path_exists,
 )
@@ -37,7 +38,9 @@ from core.acquisition.whatsapp.artifact_queue import (
 from core.evidence.classifier import EvidenceClassifier
 
 
-DIRECTORY_ARTIFACT_TYPES = frozenset({"media_directory", "backup_directory", "logs", "cache", "temporary"})
+DIRECTORY_ARTIFACT_TYPES = frozenset({"media_directory", "backup_directory", "logs", "cache", "temporary", "exported_chat"})
+
+DATABASE_EXTENSIONS = frozenset({".db", ".sqlite", ".sqlite3", ".db3", ".crypt12", ".crypt14", ".crypt15"})
 
 
 class WhatsAppArtifactAcquirer:
@@ -50,6 +53,10 @@ class WhatsAppArtifactAcquirer:
             for entry in ctx.evidence_index
             if entry.get("sha256") or entry.get("hash")
         }
+        profile = getattr(ctx, "android_profile", None)
+        self._allow_sandbox_access = bool(
+            profile is not None and getattr(profile, "root_state", "") == "ROOTED"
+        )
 
     def acquire(self, item: QueueItem) -> QueueItem:
         """Attempt acquisition for one queue item; never raises."""
@@ -57,7 +64,7 @@ class WhatsAppArtifactAcquirer:
             item.recoverability = infer_recoverability(item.status, item.artifact_type)
             return item
 
-        if is_sandbox_path(item.path):
+        if is_sandbox_path(item.path) and not self._allow_sandbox_access:
             return self._finalize(item, STATUS_SANDBOX_RESTRICTED, FAILURE_SANDBOX_RESTRICTED)
 
         try:
@@ -72,26 +79,66 @@ class WhatsAppArtifactAcquirer:
             return self._acquire_directory(item)
         return self._acquire_file(item)
 
+    def _pull_remote_file(self, remote_path: str, local_path: Path) -> tuple[bool, str]:
+        """Pull one remote file, using a rooted staging copy for sandbox paths when allowed."""
+        reason = FAILURE_MISSING
+        try:
+            self.ctx.run_adb(["pull", remote_path, str(local_path)], timeout=self.ctx.pull_timeout)
+            if local_path.exists() and local_path.stat().st_size > 0:
+                return True, ""
+        except Exception as exc:
+            reason = normalize_failure_reason(classify_adb_failure(exc, remote_path), remote_path)
+
+        if not self._allow_sandbox_access or not is_sandbox_path(remote_path):
+            return False, reason
+
+        staging_dir = f"{self.ctx.storage_root.rstrip('/')}/MFT-Pro-staging"
+        staging_path = f"{staging_dir}/{local_path.name}"
+        remote_q = quote_shell_path(remote_path)
+        staging_q = quote_shell_path(staging_path)
+        dir_q = quote_shell_path(staging_dir)
+        try:
+            self.ctx.run_adb(
+                ["shell", f"su -c 'mkdir -p {dir_q} && cp {remote_q} {staging_q}'"],
+                timeout=self.ctx.pull_timeout,
+            )
+            self.ctx.run_adb(["pull", staging_path, str(local_path)], timeout=self.ctx.pull_timeout)
+            self.ctx.run_adb(["shell", f"su -c 'rm -f {staging_q}'"], timeout=self.ctx.discovery_timeout)
+            if local_path.exists() and local_path.stat().st_size > 0:
+                return True, ""
+        except Exception as exc:
+            reason = normalize_failure_reason(classify_adb_failure(exc, remote_path), remote_path)
+        return False, reason
+
     def _acquire_file(self, item: QueueItem) -> QueueItem:
         local_path = self._local_destination(item, Path(item.path).name)
         self.ctx.diagnostic("INFO", f"WHATSAPP ACQUIRE FILE: {item.path} -> {local_path}")
-        try:
-            self.ctx.run_adb(["pull", item.path, str(local_path)], timeout=self.ctx.pull_timeout)
-        except Exception as exc:
-            reason = normalize_failure_reason(classify_adb_failure(exc, item.path), item.path)
+        pulled, reason = self._pull_remote_file(item.path, local_path)
+        if not pulled:
             if reason == FAILURE_PERMISSION_DENIED:
                 return self._finalize(item, STATUS_PERMISSION_DENIED, reason)
             if reason == FAILURE_SANDBOX_RESTRICTED:
                 return self._finalize(item, STATUS_SANDBOX_RESTRICTED, reason)
-            return self._finalize(item, STATUS_UNSUPPORTED, reason)
-
-        if not local_path.exists() or local_path.stat().st_size == 0:
-            return self._finalize(item, STATUS_CORRUPTED, "pull produced empty file")
+            return self._finalize(item, STATUS_UNSUPPORTED, reason or FAILURE_MISSING)
 
         return self._register_file(item, local_path)
 
+    def _should_acquire_directory_file(self, item: QueueItem, remote_file: str) -> bool:
+        lowered = remote_file.lower()
+        name = Path(remote_file).name.lower()
+        if item.artifact_type == "exported_chat":
+            return name.endswith(".txt") or "whatsapp" in lowered
+        if item.artifact_type == "backup_directory" and item.path.rstrip("/").endswith("Databases"):
+            return any(name.endswith(ext) for ext in DATABASE_EXTENSIONS) or name in {"msgstore.db-wal", "wa.db-wal", "msgstore.db-shm", "wa.db-shm"}
+        return True
+
     def _acquire_directory(self, item: QueueItem) -> QueueItem:
-        files, failure_reason = run_shell_find_files(self.ctx.run_adb, item.path, self.ctx.discovery_timeout)
+        files, failure_reason = run_shell_find_files(
+            self.ctx.run_adb,
+            item.path,
+            self.ctx.discovery_timeout,
+            allow_sandbox_access=self._allow_sandbox_access,
+        )
         if failure_reason == FAILURE_SANDBOX_RESTRICTED:
             return self._finalize(item, STATUS_SANDBOX_RESTRICTED, failure_reason)
         if failure_reason == FAILURE_PERMISSION_DENIED:
@@ -103,12 +150,12 @@ class WhatsAppArtifactAcquirer:
         last_local: Optional[Path] = None
         last_sha = ""
         for remote_file in files:
+            if not self._should_acquire_directory_file(item, remote_file):
+                continue
             local_file = self._local_destination(item, Path(remote_file).name)
             local_file.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                self.ctx.run_adb(["pull", remote_file, str(local_file)], timeout=self.ctx.pull_timeout)
-            except Exception as exc:
-                reason = normalize_failure_reason(classify_adb_failure(exc, remote_file), remote_file)
+            pulled, reason = self._pull_remote_file(remote_file, local_file)
+            if not pulled:
                 level = log_level_for_failure(reason)
                 self.ctx.diagnostic(level, f"WHATSAPP PULL FAILED: {remote_file} :: {reason}")
                 if self.ctx.report_file_failed is not None:
@@ -116,8 +163,6 @@ class WhatsAppArtifactAcquirer:
                         self.ctx.report_file_failed(remote_file, reason)
                     except Exception:
                         pass
-                continue
-            if not local_file.exists():
                 continue
             registered = self._register_file(item, local_file, remote_source=remote_file, finalize=False)
             if registered.status == STATUS_ACQUIRED:
@@ -219,8 +264,26 @@ class WhatsAppArtifactAcquirer:
             return item
         return item
 
+    @staticmethod
+    def _evidence_subfolder(artifact_type: str, path: str = "") -> str:
+        normalized = (path or "").replace("\\", "/").rstrip("/")
+        if artifact_type == "backup_directory" and normalized.endswith("Databases"):
+            return "whatsapp_databases"
+        mapping = {
+            "sqlite_database": "whatsapp_databases",
+            "contact_database": "whatsapp_databases",
+            "wal_file": "whatsapp_databases",
+            "shm_file": "whatsapp_databases",
+            "encrypted_backup": "whatsapp_databases",
+            "exported_chat": "whatsapp_chats",
+            "backup_directory": "whatsapp_documents",
+            "media_directory": "whatsapp_media",
+            "preferences": "whatsapp_documents",
+        }
+        return mapping.get(artifact_type, "whatsapp_media")
+
     def _local_destination(self, item: QueueItem, filename: str) -> Path:
-        subfolder = self._evidence_subfolder(item.artifact_type)
+        subfolder = self._evidence_subfolder(item.artifact_type, item.path)
         safe_name = filename.replace(" ", "_")
         return (
             self.ctx.evidence_root
@@ -229,20 +292,6 @@ class WhatsAppArtifactAcquirer:
             / item.artifact_type
             / safe_name
         )
-
-    @staticmethod
-    def _evidence_subfolder(artifact_type: str) -> str:
-        mapping = {
-            "sqlite_database": "whatsapp_databases",
-            "contact_database": "whatsapp_databases",
-            "wal_file": "whatsapp_databases",
-            "shm_file": "whatsapp_databases",
-            "encrypted_backup": "whatsapp_documents",
-            "backup_directory": "whatsapp_documents",
-            "media_directory": "whatsapp_media",
-            "preferences": "whatsapp_documents",
-        }
-        return mapping.get(artifact_type, "whatsapp_media")
 
     def _finalize(self, item: QueueItem, status: str, reason: str) -> QueueItem:
         item.status = status

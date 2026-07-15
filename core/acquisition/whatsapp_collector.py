@@ -22,9 +22,17 @@ class WhatsAppCollector(BaseCollector):
 
     def get_remote_roots(self) -> List[str]:
         roots: List[str] = []
+        probe = self.ctx.path_probe
         for package in iter_active_packages():
-            for target in artifact_targets(self.ctx.storage_root, package):
+            for target in artifact_targets(
+                self.ctx.storage_root,
+                package,
+                android_profile=self.ctx.android_profile,
+                storage_layout=self.ctx.storage_layout,
+            ):
                 roots.extend(target.remote_paths)
+        if probe is not None:
+            return probe.dedupe_paths(roots)
         return roots
 
     def collect(self) -> Dict[str, Any]:

@@ -12,6 +12,7 @@ TYPE_PRIORITY: Dict[str, int] = {
     "preferences": 95,
     "contact_database": 90,
     "encrypted_backup": 80,
+    "exported_chat": 85,
     "media_directory": 70,
     "backup_directory": 80,
     "logs": 40,

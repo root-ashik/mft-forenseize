@@ -26,11 +26,16 @@ from core.acquisition.app_collector import AppCollector
 from core.acquisition.base import DEFAULT_STORAGE_ROOT, BaseCollector, CollectorContext
 from core.acquisition.contacts_collector import ContactsCollector
 from core.acquisition.acquisition_queue import build_acquisition_queue
+from core.acquisition.collector_trace import collector_trace, write_collector_trace
+from core.acquisition.adb_safety import PRODUCTION_MAX_ADB_TIMEOUT, adb_command_logger, cap_adb_timeout, run_adb_with_safety
 from core.acquisition.adb_cache import ADBCache
+from core.acquisition.debug_report import write_acquisition_debug_report
+from core.acquisition.pipeline_audit import pipeline_audit
 from core.acquisition.coverage import build_coverage_report, write_coverage_report
 from core.acquisition.device_collector import DeviceCollector
 from core.acquisition.discovery import discover_storage_root, run_discovery_pass
 from core.acquisition.discovery_inventory import build_discovery_inventory
+from core.acquisition.discovery_session import DiscoverySession
 from core.acquisition.diagnostics import AcquisitionDiagnosticsCollector, write_acquisition_diagnostics
 from core.acquisition.diagnostics_report import build_acquisition_diagnostics_report
 from core.acquisition.document_collector import DocumentCollector
@@ -54,6 +59,9 @@ from core.acquisition.system_artifacts_collector import SystemArtifactsCollector
 from core.acquisition.telegram_collector import TelegramCollector
 from core.acquisition.whatsapp_collector import WhatsAppCollector
 from core.acquisition.weighted_progress import WeightedProgressCalculator
+from core.android.acquisition_planner import AcquisitionPlanner
+from core.android.compatibility_report import build_compatibility_report, write_compatibility_report
+from core.android.plan_progress import PlanProgressCalculator
 from core.evidence.classifier import EvidenceClassifier
 from core.evidence.manager import EvidenceManager
 from core.hashing.engine import HashEngine, hash_file_dual, sha256_of_file
@@ -123,6 +131,8 @@ class AcquisitionEngine:
         self._heartbeat_worker: Optional[HeartbeatWorker] = None
         self._adb_cache: Optional[ADBCache] = None
         self._production_progress: Optional[ProductionProgressEngine] = None
+        self._plan_progress: Optional[PlanProgressCalculator] = None
+        self._acquisition_plan: Optional[Any] = None
 
         self.context = CollectorContext(
             adb_manager=adb_manager,
@@ -187,37 +197,44 @@ class AcquisitionEngine:
         return str(command)
 
     def run_adb(self, command: Any, timeout: Optional[int] = None) -> str:
-        """Execute an adb command with START/SUCCESS/ERROR/TIMEOUT diagnostics."""
-        if self._adb_cache is not None:
-            return self._adb_cache.run(command, timeout=timeout)
-        return self._run_adb_impl(command, timeout=timeout)
+        """Execute an adb command with START/END diagnostics and collector trace."""
+        from core.acquisition.collector_trace import collector_trace
+
+        command_text = self._format_adb_command(command)
+        effective_timeout = cap_adb_timeout(timeout if timeout is not None else self.short_timeout)
+        runtime_context.update(current_adb_command=command_text)
+        collector_trace.record_adb_start(command_text)
+        start = perf_counter()
+        try:
+            if self._adb_cache is not None:
+                output = self._adb_cache.run(command, timeout=effective_timeout) or ""
+            else:
+                output = self._run_adb_impl(command, timeout=effective_timeout)
+            collector_trace.record_adb_end(command_text, duration_seconds=perf_counter() - start)
+            return output
+        except Exception as exc:
+            collector_trace.record_adb_end(
+                command_text,
+                duration_seconds=perf_counter() - start,
+                exit_code=type(exc).__name__,
+            )
+            raise
 
     def _run_adb_impl(self, command: Any, timeout: Optional[int] = None) -> str:
         if not hasattr(self.adb_manager, "run_adb"):
             raise RuntimeError("adb_manager must expose a run_adb method")
 
         command_text = self._format_adb_command(command)
-        effective_timeout = self.short_timeout if timeout is None else timeout
-        start_time = perf_counter()
+        effective_timeout = cap_adb_timeout(timeout if timeout is not None else self.short_timeout)
         runtime_context.update(current_adb_command=command_text)
-        self._diagnostic("ADB START", f"timeout={effective_timeout}s: {command_text}")
-        try:
-            output = self.adb_manager.run_adb(command, timeout=effective_timeout) or ""
-        except (TimeoutError, ADBTimeoutError) as exc:
-            elapsed = perf_counter() - start_time
-            self._diagnostic("ADB TIMEOUT", f"after {elapsed:.2f}s timeout={effective_timeout}s exit=timeout: {command_text} :: {exc}")
-            raise
-        except Exception as exc:
-            elapsed = perf_counter() - start_time
-            exit_code = getattr(exc, "returncode", "error")
-            self._diagnostic("ADB ERROR", f"after {elapsed:.2f}s timeout={effective_timeout}s exit={exit_code}: {command_text} :: {exc}")
-            raise
-        elapsed = perf_counter() - start_time
-        self._diagnostic(
-            "ADB SUCCESS",
-            f"after {elapsed:.2f}s timeout={effective_timeout}s: {command_text} output_length={len(output)}",
+        return run_adb_with_safety(
+            self.adb_manager,
+            command,
+            timeout=effective_timeout,
+            diagnostic=self._diagnostic,
+            maximum_timeout=PRODUCTION_MAX_ADB_TIMEOUT,
+            trace_adb=False,
         )
-        return output
 
     # -- Phase 3.2: immediate per-file evidence-database registration ------
 
@@ -311,6 +328,14 @@ class AcquisitionEngine:
             application=payload.get("application"),
         )
 
+    def _emit_preparation_progress(self, message: str, *, fraction: Optional[float] = None) -> None:
+        """Emit live preparation-band progress so the UI does not stall at 5%."""
+        if fraction is None:
+            fraction = getattr(self, "_preparation_fraction", 0.0)
+        else:
+            self._preparation_fraction = fraction
+        self._emit_pipeline("build_inventory", message, fraction=fraction)
+
     def _emit_pipeline(self, phase: str, message: str, *, fraction: float = 0.0, **kwargs: Any) -> None:
         if self._pipeline_callback is None:
             return
@@ -321,6 +346,7 @@ class AcquisitionEngine:
             overall_stage = overall_stage or self._production_progress._current_stage
             stage_percent = stage_percent if stage_percent is not None else self._production_progress.stage_percent()
         progress = self._pipeline_calculator.build(phase, message, fraction=fraction, **kwargs)
+        trace_live = collector_trace.live_snapshot()
         if self._production_progress is not None:
             progress = PipelineProgress(
                 phase=progress.phase,
@@ -333,14 +359,15 @@ class AcquisitionEngine:
                 folders_discovered=progress.folders_discovered,
                 speed_bytes_per_sec=progress.speed_bytes_per_sec,
                 eta_seconds=progress.eta_seconds,
-                current_collector=kwargs.get("current_collector", progress.current_collector),
-                current_file=kwargs.get("current_file", progress.current_file),
+                current_collector=kwargs.get("current_collector") or trace_live.get("current_collector") or progress.current_collector,
+                current_file=kwargs.get("current_file") or trace_live.get("current_file") or progress.current_file,
                 current_stage=kwargs.get("current_stage", progress.current_stage),
                 current_application=kwargs.get("current_application", progress.current_application),
-                current_artifact=kwargs.get("current_artifact", progress.current_artifact),
-                elapsed_seconds=kwargs.get("elapsed_seconds", progress.elapsed_seconds),
+                current_artifact=kwargs.get("current_artifact") or trace_live.get("current_artifact") or progress.current_artifact,
+                elapsed_seconds=kwargs.get("elapsed_seconds") or trace_live.get("elapsed_seconds") or progress.elapsed_seconds,
                 stage_percent=stage_percent or 0,
                 overall_stage=overall_stage or "",
+                last_completed_collector=trace_live.get("last_completed_collector", ""),
             )
         try:
             self._pipeline_callback(progress)
@@ -463,6 +490,7 @@ class AcquisitionEngine:
         self._production_progress = ProductionProgressEngine()
         schedule = AcquisitionScheduler(investigation_type=investigation_type, profile=profile).build(
             custom_stages=custom_stages,
+            capability_report=capability_report,
         )
         stages = resolve_stages(profile, custom_stages=schedule.enabled_stage_names or custom_stages)
         stage_names = [stage.name for stage in stages]
@@ -484,6 +512,7 @@ class AcquisitionEngine:
         self.context.report_artifact_skipped = self._report_artifact_skipped
         self.context.report_artifact_diagnostic = self._handle_artifact_diagnostic
         self.context.set_progress_context = self._diagnostics_collector.set_progress_context
+        self.context.emit_pipeline_message = lambda message: self._emit_preparation_progress(message)
 
         state_path = self.device_root / STATE_FILENAME
         resume_paths: Set[str] = set()
@@ -504,6 +533,20 @@ class AcquisitionEngine:
             profile=profile,
         )
         acquisition_watchdog.bind(self.device_root)
+        adb_command_logger.bind(self.device_root)
+
+        def _trace_progress(snapshot: Dict[str, Any]) -> None:
+            self._emit_pipeline(
+                "execute_acquisition",
+                f"Collecting {snapshot.get('current_collector') or 'artifacts'}",
+                current_collector=snapshot.get("current_collector", ""),
+                current_artifact=snapshot.get("current_artifact", ""),
+                current_file=snapshot.get("current_file", ""),
+                elapsed_seconds=snapshot.get("elapsed_seconds", 0),
+            )
+
+        collector_trace.bind(self.device_root, progress_callback=_trace_progress)
+        pipeline_audit.bind(self.device_root)
         if self._heartbeat_worker is None:
             self._heartbeat_worker = HeartbeatWorker("acquisition-engine", device_root=self.device_root)
             self._heartbeat_worker.start()
@@ -525,9 +568,11 @@ class AcquisitionEngine:
         )
 
         acquisition_watchdog.stage_start("Discovery", detail="Device detection and storage scan")
+        self._preparation_fraction = 0.0
 
         self._emit_pipeline("read_device_information", "Reading device information", fraction=0.0)
-        self._emit_pipeline("read_device_information", "Reading device information", fraction=1.0)
+        self._emit_pipeline("read_device_information", "Reading device information", fraction=0.05)
+        self._preparation_fraction = 0.05
 
         self._emit_pipeline("verify_adb_state", "Verifying ADB state", fraction=0.0)
         try:
@@ -536,24 +581,55 @@ class AcquisitionEngine:
                 self._report_artifact_skipped("adb shell", "adb unavailable", "engine")
         except Exception as exc:
             self._report_artifact_skipped("adb shell", f"adb unavailable: {exc}", "engine")
-        self._emit_pipeline("verify_adb_state", "Verifying ADB state", fraction=1.0)
+        self._emit_pipeline("verify_adb_state", "Verifying ADB state", fraction=0.1)
+        self._preparation_fraction = 0.1
 
-        self._emit_pipeline("discover_storage", "Scanning storage", fraction=0.0)
+        self._emit_pipeline("discover_storage", "Discovering storage", fraction=0.0)
+        android_profile = None
+        storage_layout = None
+        discovery_session = None
         try:
-            storage_root = discover_storage_root(self.run_adb, timeout=self.discovery_timeout)
+            discovery_session = DiscoverySession.build(
+                self.run_adb,
+                adb_cache=self._adb_cache,
+                timeout=self.discovery_timeout,
+            )
+            android_profile = discovery_session.android_profile
+            storage_layout = discovery_session.storage_layout
+            storage_root = discovery_session.storage_root
+            self.context.android_profile = android_profile
+            self.context.storage_layout = storage_layout
+            self.context.path_probe = discovery_session.path_probe
         except Exception as exc:
-            storage_root = DEFAULT_STORAGE_ROOT
-            self._diagnostic("WARNING", f"Storage root discovery failed, using default {storage_root}: {exc}")
+            try:
+                storage_root = discover_storage_root(
+                    self.run_adb,
+                    timeout=self.discovery_timeout,
+                    android_profile=android_profile,
+                    storage_layout=storage_layout,
+                )
+            except Exception:
+                storage_root = DEFAULT_STORAGE_ROOT
+            self._diagnostic("WARNING", f"Universal storage discovery failed, using fallback {storage_root}: {exc}")
         self.context.storage_root = storage_root
         self.context.resume_completed_paths = resume_paths
         self._diagnostic("INFO", f"Storage root resolved: {storage_root}")
-        self._emit_pipeline("discover_storage", f"Storage root: {storage_root}", fraction=1.0)
+        if android_profile is not None:
+            self._diagnostic(
+                "INFO",
+                f"Android profile: {android_profile.manufacturer} {android_profile.model} "
+                f"API {android_profile.sdk} ({android_profile.manufacturer_key})",
+            )
+        self._emit_pipeline("discover_storage", f"Storage root: {storage_root}", fraction=0.2)
+        self._preparation_fraction = 0.2
 
         def _device_validation() -> Dict[str, Any]:
             from core.acquisition.device_probe import probe_device_details
 
             details = probe_device_details(self.run_adb, timeout=self.short_timeout)
-            if self._adb_cache is not None:
+            if discovery_session is not None:
+                details.setdefault("installed_packages", len(discovery_session.installed_packages))
+            elif self._adb_cache is not None:
                 self._adb_cache.load_installed_packages(timeout=self.short_timeout)
                 self._adb_cache.snapshot.android_version = str(details.get("android_version", ""))
                 self._adb_cache.snapshot.api_level = str(details.get("api_level", ""))
@@ -573,10 +649,15 @@ class AcquisitionEngine:
             discovery_inventory = None
 
         if discovery_inventory is None:
+            self._emit_pipeline("build_inventory", "Building discovery inventory", fraction=0.25)
+            self._preparation_fraction = 0.25
 
             def _inventory_progress(snapshot: Dict[str, Any]) -> None:
                 paths_total = max(snapshot.get("paths_total") or 1, 1)
-                fraction = (snapshot.get("paths_scanned") or 0) / paths_total
+                base = 0.25
+                span = 0.25
+                fraction = base + span * ((snapshot.get("paths_scanned") or 0) / paths_total)
+                self._preparation_fraction = fraction
                 self._emit_pipeline(
                     "build_inventory",
                     f"Inventory: scanning {snapshot.get('current_path', '')}",
@@ -590,7 +671,9 @@ class AcquisitionEngine:
                 self.run_adb,
                 storage_root,
                 timeout=self.discovery_timeout,
+                storage_layout=storage_layout,
                 progress_callback=_inventory_progress,
+                path_probe=self.context.path_probe,
             )
 
         self._write_json(self.device_root / "discovery_inventory.json", discovery_inventory)
@@ -599,6 +682,7 @@ class AcquisitionEngine:
 
         queue_payload = acquisition_queue or build_acquisition_queue(
             capability_report or {"total_estimated_files": discovered_files_total, "total_estimated_bytes": discovered_bytes_total},
+            discovery_inventory=discovery_inventory,
         )
         self._write_json(self.device_root / "acquisition_queue.json", queue_payload)
         self._emit_pipeline(
@@ -609,9 +693,59 @@ class AcquisitionEngine:
             bytes_total=queue_payload.get("total_estimated_bytes") or discovered_bytes_total,
         )
 
-        discovery_summary = run_discovery_pass(self.context, self.collectors, stage_names)
+        def _discovery_progress(stage_name: str, message: str, fraction: float) -> None:
+            prep_fraction = 0.5 + (0.45 * fraction)
+            self._preparation_fraction = prep_fraction
+            self._emit_pipeline(
+                "build_inventory",
+                message,
+                fraction=prep_fraction,
+                current_collector=stage_name,
+                current_application=message.replace("Discovering ", ""),
+            )
+
+        discovery_summary = run_discovery_pass(
+            self.context,
+            self.collectors,
+            stage_names,
+            progress_callback=_discovery_progress,
+        )
         self._write_json(self.device_root / "discovery_summary.json", discovery_summary)
         self._weighted_progress = WeightedProgressCalculator(discovery_summary)
+
+        if android_profile is None or storage_layout is None:
+            from core.android.android_profile import AndroidProfile
+            from core.android.storage_profiles import StorageLayout
+
+            android_profile = AndroidProfile(
+                manufacturer=str((capability_report or {}).get("manufacturer", "Unknown")),
+                model="Unknown",
+                sdk=int((capability_report or {}).get("api_level") or 0),
+                adb_capabilities={"shell": True, "packages": True, "storage": True, "pull": True},
+            )
+            storage_layout = StorageLayout(primary_root=storage_root)
+
+        skipped_from_capability = list((capability_report or {}).get("skipped_stages") or [])
+        planner = AcquisitionPlanner(
+            android_profile,
+            storage_layout,
+            capability_report=capability_report,
+            discovery_inventory=discovery_inventory,
+            discovery_summary=discovery_summary,
+            enabled_stages=stage_names,
+            skipped_stages=skipped_from_capability,
+        )
+
+        self._acquisition_plan = planner.build()
+        self._write_json(self.device_root / "acquisition_plan.json", self._acquisition_plan.as_dict())
+        compat_payload = build_compatibility_report(
+            android_profile,
+            storage_layout,
+            plan=self._acquisition_plan,
+            enabled_stages=stage_names,
+        )
+        write_compatibility_report(self.device_root, compat_payload)
+        self._plan_progress = PlanProgressCalculator(self._acquisition_plan)
         if not discovered_files_total:
             discovered_files_total = sum(item["file_count"] for item in discovery_summary.values())
         if not discovered_bytes_total:
@@ -620,11 +754,12 @@ class AcquisitionEngine:
         self._emit_pipeline(
             "build_inventory",
             f"Inventory: {discovered_files_total} files, {discovered_bytes_total} bytes estimated",
-            fraction=1.0,
+            fraction=0.98,
             files_total=discovered_files_total,
             bytes_total=discovered_bytes_total,
             folders_discovered=len(discovery_inventory.get("entries") or []),
         )
+        self._preparation_fraction = 0.98
         self._log("INFO", f"Discovery complete: {discovered_files_total} files (~{discovered_bytes_total} bytes)")
         acquisition_watchdog.stage_end("Discovery", detail=f"{discovered_files_total} files")
         acquisition_watchdog.stage_start("Inventory", detail="Discovery inventory complete")
@@ -633,19 +768,14 @@ class AcquisitionEngine:
         acquisition_watchdog.stage_end("Queue")
 
         def _telemetry_bridge(telemetry: ProgressTelemetry) -> None:
-            if self._weighted_progress is not None:
+            if self._plan_progress is not None:
+                pipeline_percent = self._plan_progress.update(
+                    files_done=telemetry.files_done,
+                    bytes_done=telemetry.bytes_done,
+                )
+                stage_percent = self._plan_progress.stage_percent()
+            elif self._weighted_progress is not None:
                 runtime_context.update(progress_percent=self._weighted_progress.percent())
-            runtime_context.update(
-                current_collector=telemetry.collector or "",
-                current_application=telemetry.current_application or telemetry.collector or "",
-                current_artifact=telemetry.current_artifact or "",
-                current_file=telemetry.current_file or "",
-                bytes_transferred=telemetry.bytes_done,
-            )
-            if self._heartbeat_worker is not None:
-                self._heartbeat_worker.touch(last_file=telemetry.current_file or "", activity=telemetry.message)
-            intra = 0.0
-            if self._weighted_progress is not None:
                 intra = self._weighted_progress.update_intra_stage(
                     files_done=telemetry.files_done,
                     files_total=telemetry.files_total,
@@ -653,6 +783,7 @@ class AcquisitionEngine:
                     bytes_total=telemetry.bytes_total,
                 )
                 pipeline_percent = self._weighted_progress.percent()
+                stage_percent = int(intra * 100)
             else:
                 pipeline_percent = self._pipeline_calculator.phase_percent(
                     "execute_acquisition",
@@ -660,6 +791,21 @@ class AcquisitionEngine:
                         (telemetry.files_done / telemetry.files_total) if telemetry.files_total else 0.0
                     ),
                 )
+                stage_percent = pipeline_percent
+            runtime_context.update(
+                progress_percent=pipeline_percent,
+                current_collector=telemetry.collector or "",
+                current_application=telemetry.current_application or telemetry.collector or "",
+                current_artifact=telemetry.current_artifact or "",
+                current_file=telemetry.current_file or "",
+                bytes_transferred=telemetry.bytes_done,
+            )
+            collector_trace.touch_activity(
+                artifact=telemetry.current_artifact or "",
+                file_path=telemetry.current_file or "",
+            )
+            if self._heartbeat_worker is not None:
+                self._heartbeat_worker.touch(last_file=telemetry.current_file or "", activity=telemetry.message)
             telemetry_tracker.set_pipeline_percent(pipeline_percent)
             self._emit_pipeline(
                 "execute_acquisition",
@@ -704,7 +850,11 @@ class AcquisitionEngine:
                 except Exception:
                     pass
 
-        telemetry_tracker = TelemetryTracker(stage_count=len(stage_names), telemetry_callback=_telemetry_bridge)
+        telemetry_tracker = TelemetryTracker(
+            stage_count=len(stage_names),
+            telemetry_callback=_telemetry_bridge,
+            min_interval_seconds=0.2,
+        )
         telemetry_tracker.set_totals(files_total=discovered_files_total, bytes_total=discovered_bytes_total)
         telemetry_tracker.folders_discovered = len(discovery_inventory.get("entries") or [])
         self.context.report_file_progress = telemetry_tracker.report_file
@@ -737,6 +887,13 @@ class AcquisitionEngine:
         if connector_callback is not None:
             production_pipeline.run_stage("connector", _connector_handler, state, resume=resume)
             connector_result = connector_holder.get("result")
+
+        self.context.emit_pipeline_message = None
+        self.context.emit_acquisition_message = lambda message, label="": self._emit_pipeline(
+            "execute_acquisition",
+            message,
+            current_application=label or message.replace("Collecting ", ""),
+        )
 
         results: Dict[str, Any] = {}
         try:
@@ -777,8 +934,9 @@ class AcquisitionEngine:
                 self._log("INFO", f"Starting {stage.label}")
                 self._emit_pipeline(
                     "execute_acquisition",
-                    f"Acquiring: {stage.label}",
+                    f"Collecting {stage.label}",
                     current_collector=stage.label,
+                    current_application=stage.label,
                     files_done=telemetry_tracker.files_done,
                     files_total=telemetry_tracker.files_total,
                     bytes_done=telemetry_tracker.bytes_done,
@@ -974,6 +1132,15 @@ class AcquisitionEngine:
 
         self._emit_pipeline("finalize_case", "Finalizing case", fraction=1.0)
 
+        debug_report_path = None
+        collector_trace_path = None
+        try:
+            runtime_context.update(evidence_count=len(self.evidence_index))
+            collector_trace_path = str(write_collector_trace(self.device_root))
+            debug_report_path = str(write_acquisition_debug_report(self.device_root))
+        except Exception:
+            pass
+
         return {
             "results": results,
             "profile": profile,
@@ -998,6 +1165,8 @@ class AcquisitionEngine:
             "connector": connector_result,
             "production_pipeline": production_pipeline.summary(),
             "acquisition_schedule": schedule.as_dict(),
+            "acquisition_debug_report": debug_report_path,
+            "collector_trace": collector_trace_path,
             **finalize_result,
         }
 
@@ -1021,6 +1190,7 @@ class AcquisitionEngine:
     def _run_chat_source_intelligence(self) -> Dict[str, Any]:
         """Phase 8.1.5: analyze messaging sources before any parser executes."""
         acquisition_watchdog.stage_start("Chat Source Intelligence")
+        self._emit_pipeline("parser", "Analyzing chat sources…", fraction=0.0)
         try:
             from core.chat_intelligence.chat_source_engine import ChatSourceEngine
 
@@ -1041,6 +1211,16 @@ class AcquisitionEngine:
         finally:
             acquisition_watchdog.stage_end("Chat Source Intelligence")
 
+    def _emit_parser_progress(self, domain: str, parser_key: str, index: int, total: int) -> None:
+        fraction = 1.0 if total <= 0 else (index + 0.5) / total
+        self._emit_pipeline(
+            "parser",
+            f"Parsing {domain}/{parser_key}…",
+            fraction=fraction,
+            current_application=domain,
+            current_artifact=parser_key,
+        )
+
     def _parse_messaging_after_acquisition(self) -> Dict[str, Any]:
         """Parse acquired messaging artifacts (Phase 5.2+) via :class:`MessagingEngine`."""
         acquisition_watchdog.stage_start("Messaging Parser")
@@ -1056,7 +1236,10 @@ class AcquisitionEngine:
                 evidence_root=str(self.evidence_root),
             )
             results: Dict[str, Any] = {}
-            for parser in engine.list_registered_parsers():
+            parsers = list(engine.list_registered_parsers())
+            total = len(parsers)
+            for index, parser in enumerate(parsers):
+                self._emit_parser_progress("messaging", parser.app_key, index, total)
                 runtime_context.update(parser_executing=f"messaging:{parser.app_key}")
                 self._diagnostic("INFO", f"PARSER START: messaging/{parser.app_key}")
                 try:
@@ -1102,7 +1285,10 @@ class AcquisitionEngine:
                 evidence_root=str(self.evidence_root),
             )
             results: Dict[str, Any] = {}
-            for parser in engine.list_registered_parsers():
+            parsers = list(engine.list_registered_parsers())
+            total = len(parsers)
+            for index, parser in enumerate(parsers):
+                self._emit_parser_progress("browser", parser.app_key, index, total)
                 runtime_context.update(parser_executing=f"browser:{parser.app_key}")
                 self._diagnostic("INFO", f"PARSER START: browser/{parser.app_key}")
                 try:
@@ -1147,7 +1333,10 @@ class AcquisitionEngine:
                 evidence_root=str(self.evidence_root),
             )
             results: Dict[str, Any] = {}
-            for parser in engine.list_registered_parsers():
+            parsers = list(engine.list_registered_parsers())
+            total = len(parsers)
+            for index, parser in enumerate(parsers):
+                self._emit_parser_progress("system", parser.source_key, index, total)
                 runtime_context.update(parser_executing=f"system:{parser.source_key}")
                 self._diagnostic("INFO", f"PARSER START: system/{parser.source_key}")
                 try:

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from PySide6.QtCore import QThread, QObject, Signal
+from PySide6.QtCore import QThread, QObject, Signal, QTimer
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -25,8 +26,12 @@ from core.acquisition.estimate import estimate_acquisition
 from core.acquisition.investigation_types import DEFAULT_INVESTIGATION_TYPE, list_investigation_types
 from core.extraction_manager import ExtractionManager
 from database.case_manager import load_case
+from core.ui.acquisition_telemetry_queue import AcquisitionTelemetryQueue
 from core.debug.crash_handler import wrap_qthread_worker_run
+from ui.acquisition_telemetry_controller import AcquisitionTelemetryController
 from ui.connector_prompts import prompt_connector_uninstall
+from ui.qt_helpers import connect_queued
+from ui.acquisition_lifecycle import ACQUISITION_COMPLETE, log_lifecycle
 
 
 class DeviceProbeWorker(QObject):
@@ -75,36 +80,51 @@ class CapabilityScanWorker(QObject):
 
     def run(self) -> None:
         try:
+            def _on_progress(snapshot: Dict[str, Any]) -> None:
+                message = snapshot.get("message") or snapshot.get("phase") or "Scanning device capabilities..."
+                self.progress.emit(str(message))
+
             self.progress.emit("Scanning device capabilities...")
-            report = self.manager.scan_capabilities(investigation_type=self.investigation_type)
+            report = self.manager.scan_capabilities(
+                investigation_type=self.investigation_type,
+                progress_callback=_on_progress,
+            )
             self.finished.emit(report)
         except Exception as exc:
             self.failed.emit(str(exc))
 
 
-class IntelligentAcquisitionWorker(QObject):
-    progress = Signal(int, str)
-    telemetry = Signal(object)
-    log = Signal(str)
-    finished = Signal(dict)
+class IntelligentAcquisitionThread(QThread):
+    """Run acquisition on a dedicated thread (``QThread.run``), not the UI thread."""
+
+    finished_ok = Signal(dict)
     failed = Signal(str)
 
-    def __init__(self, manager: ExtractionManager, investigation_type: str, capability_report: Dict[str, Any]):
-        super().__init__()
+    def __init__(
+        self,
+        manager: ExtractionManager,
+        investigation_type: str,
+        capability_report: Dict[str, Any],
+        telemetry_queue: AcquisitionTelemetryQueue,
+        parent: Optional[QObject] = None,
+    ):
+        super().__init__(parent)
         self.manager = manager
         self.investigation_type = investigation_type
         self.capability_report = capability_report
+        self.telemetry_queue = telemetry_queue
 
     def run(self) -> None:
         try:
-            self.manager.set_progress_callback(lambda v, d: self.progress.emit(v, d or ""))
-            self.manager.set_telemetry_callback(self.telemetry.emit)
-            self.manager.set_log_callback(self.log.emit)
+            queue = self.telemetry_queue
+            self.manager.set_progress_callback(lambda v, d: queue.push_progress(v, d))
+            self.manager.set_telemetry_callback(queue.push_telemetry)
+            self.manager.set_log_callback(queue.push_log)
             result = self.manager.run_intelligent_acquisition(
                 investigation_type=self.investigation_type,
                 capability_report=self.capability_report,
             )
-            self.finished.emit(result)
+            self.finished_ok.emit(result)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -135,8 +155,9 @@ class AcquisitionWizard(QDialog):
         self._probe_worker: Optional[DeviceProbeWorker] = None
         self._connector_thread: Optional[QThread] = None
         self._connector_worker: Optional[ConnectorInstallWorker] = None
-        self._acq_thread: Optional[QThread] = None
-        self._acq_worker: Optional[IntelligentAcquisitionWorker] = None
+        self._acq_thread: Optional[IntelligentAcquisitionThread] = None
+        self._telemetry_queue: Optional[AcquisitionTelemetryQueue] = None
+        self._telemetry_controller: Optional[AcquisitionTelemetryController] = None
 
         self.setWindowTitle("Intelligent Acquisition Manager")
         self.resize(920, 720)
@@ -342,11 +363,11 @@ class AcquisitionWizard(QDialog):
         self._connector_worker = ConnectorInstallWorker(self.manager, choice)
         wrap_qthread_worker_run(self._connector_worker)
         self._connector_worker.moveToThread(self._connector_thread)
-        self._connector_thread.started.connect(self._connector_worker.run)
-        self._connector_worker.finished.connect(lambda result: self._on_connector_finished(choice, result))
-        self._connector_worker.failed.connect(self._on_connector_failed)
-        self._connector_worker.finished.connect(self._connector_thread.quit)
-        self._connector_worker.failed.connect(self._connector_thread.quit)
+        connect_queued(self._connector_thread.started, self._connector_worker.run)
+        connect_queued(self._connector_worker.finished, lambda result: self._on_connector_finished(choice, result))
+        connect_queued(self._connector_worker.failed, self._on_connector_failed)
+        connect_queued(self._connector_worker.finished, self._connector_thread.quit)
+        connect_queued(self._connector_worker.failed, self._connector_thread.quit)
         self._connector_thread.start()
 
     def _on_connector_finished(self, choice: str, result: Dict[str, Any]) -> None:
@@ -482,11 +503,11 @@ class AcquisitionWizard(QDialog):
         self._probe_worker = DeviceProbeWorker(self.manager)
         wrap_qthread_worker_run(self._probe_worker)
         self._probe_worker.moveToThread(self._probe_thread)
-        self._probe_thread.started.connect(self._probe_worker.run)
-        self._probe_worker.finished.connect(self._on_device_probe_finished)
-        self._probe_worker.failed.connect(self._on_device_probe_failed)
-        self._probe_worker.finished.connect(self._probe_thread.quit)
-        self._probe_worker.failed.connect(self._probe_thread.quit)
+        connect_queued(self._probe_thread.started, self._probe_worker.run)
+        connect_queued(self._probe_worker.finished, self._on_device_probe_finished)
+        connect_queued(self._probe_worker.failed, self._on_device_probe_failed)
+        connect_queued(self._probe_worker.finished, self._probe_thread.quit)
+        connect_queued(self._probe_worker.failed, self._probe_thread.quit)
         self._probe_thread.start()
 
     def _on_device_probe_finished(self, details: Dict[str, Any]) -> None:
@@ -508,13 +529,16 @@ class AcquisitionWizard(QDialog):
         self._scan_worker = CapabilityScanWorker(self.manager, investigation_type)
         wrap_qthread_worker_run(self._scan_worker)
         self._scan_worker.moveToThread(self._scan_thread)
-        self._scan_thread.started.connect(self._scan_worker.run)
-        self._scan_worker.finished.connect(self._on_scan_finished)
-        self._scan_worker.failed.connect(self._on_scan_failed)
-        self._scan_worker.progress.connect(lambda m: self.scan_status.setText(m))
-        self._scan_worker.finished.connect(self._scan_thread.quit)
-        self._scan_worker.failed.connect(self._scan_thread.quit)
+        connect_queued(self._scan_thread.started, self._scan_worker.run)
+        connect_queued(self._scan_worker.finished, self._on_scan_finished)
+        connect_queued(self._scan_worker.failed, self._on_scan_failed)
+        connect_queued(self._scan_worker.progress, self._on_scan_progress)
+        connect_queued(self._scan_worker.finished, self._scan_thread.quit)
+        connect_queued(self._scan_worker.failed, self._scan_thread.quit)
         self._scan_thread.start()
+
+    def _on_scan_progress(self, message: str) -> None:
+        self.scan_status.setText(message)
 
     def _on_scan_finished(self, report: Dict[str, Any]) -> None:
         self.capability_report = report
@@ -538,86 +562,158 @@ class AcquisitionWizard(QDialog):
             if item.widget():
                 item.widget().deleteLater()
 
-        messaging = self.capability_report.get("messaging") or {}
+        report = self.capability_report or {}
+        profile = report.get("android_profile") or {}
+        device = report.get("device_details") or {}
+
+        summary_lines = [
+            "<b>Device</b>",
+            f"Android Version: {profile.get('android_version') or device.get('android_version', '—')}",
+            f"Manufacturer: {profile.get('manufacturer') or device.get('manufacturer', '—')}",
+            f"Model: {profile.get('model') or device.get('model', '—')}",
+            f"Storage Root: {report.get('storage_root', '—')}",
+            f"Storage Roots: {', '.join(report.get('storage_roots') or []) or '—'}",
+            f"Acquisition Coverage: {report.get('acquisition_coverage_percent', 0)}%",
+        ]
+        self.apps_layout.addWidget(QLabel("<br/>".join(summary_lines)))
+
+        warnings = report.get("warnings") or []
+        if warnings:
+            self.apps_layout.addWidget(QLabel("<b>Warnings</b>"))
+            for warning in warnings:
+                self.apps_layout.addWidget(QLabel(f"  ⚠ {warning}"))
+
+        recommendations = report.get("recommendations") or []
+        if recommendations:
+            self.apps_layout.addWidget(QLabel("<b>Recommendations</b>"))
+            for note in recommendations:
+                self.apps_layout.addWidget(QLabel(f"  • {note}"))
+
+        self.apps_layout.addWidget(QLabel("<b>Installed Messaging Apps</b>"))
+        messaging = report.get("messaging") or {}
         for app_key, app_data in messaging.items():
             packages = app_data.get("packages") or {}
             primary = packages.get(app_key) or next(iter(packages.values()), {})
-            title = QLabel(f"<b>{app_key.title()}</b>")
+            title = QLabel(f"<b>{primary.get('display_name', app_key.title())}</b>")
             self.apps_layout.addWidget(title)
             if not primary.get("installed"):
-                self.apps_layout.addWidget(QLabel(f"  Not installed — {primary.get('reason', '')}"))
+                self.apps_layout.addWidget(QLabel("  Installed: No"))
                 continue
+
+            caps = ", ".join(primary.get("capabilities") or []) or "—"
+            restrictions = ", ".join(primary.get("restrictions") or []) or "—"
+            parser_ready = "Yes" if primary.get("parser_ready") else "No"
+            self.apps_layout.addWidget(QLabel(f"  Installed: Yes"))
+            self.apps_layout.addWidget(QLabel(f"  Package: {primary.get('package', '—')}"))
+            self.apps_layout.addWidget(QLabel(f"  Version: {primary.get('version', '—')}"))
+            self.apps_layout.addWidget(QLabel(f"  Capabilities: {caps}"))
+            self.apps_layout.addWidget(QLabel(f"  Restrictions: {restrictions}"))
+            self.apps_layout.addWidget(QLabel(f"  Parser Ready: {parser_ready}"))
+            reason = primary.get("parser_ready_reason")
+            if reason:
+                self.apps_layout.addWidget(QLabel(f"  Note: {reason}"))
+
+            for step in primary.get("non_root_chat_steps") or []:
+                self.apps_layout.addWidget(QLabel(f"  → {step}"))
+
             for target_key, target in (primary.get("targets") or {}).items():
                 mark = "✓" if target.get("available") else "✗"
                 reason = f" ({target.get('reason')})" if target.get("reason") else ""
-                extras = "  WAL/SHM ✓" if target.get("wal_shm") else ""
                 self.apps_layout.addWidget(
-                    QLabel(f"  {mark} {target.get('label', target_key)}{extras}{reason}")
+                    QLabel(f"    {mark} {target.get('label', target_key)}{reason}")
                 )
         self.apps_layout.addStretch()
 
     def _populate_review(self) -> None:
         est = self.estimate or {}
+        report = self.capability_report or {}
+        stages = report.get("planned_stages") or []
+        skipped = report.get("skipped_stages") or []
+        stage_text = " → ".join(stage.replace("_", " ") for stage in stages) if stages else "Unknown"
+        files_display = est.get("estimated_files_display") or (
+            f"{est.get('estimated_files', 0):,}" if est.get("estimated_files") else "Pending inventory"
+        )
         self.review_label.setText(
             "\n".join(
                 [
-                    f"Estimated files: {est.get('estimated_files', 0):,}",
-                    f"Estimated size: {est.get('estimated_bytes', 0) / (1024 * 1024):.1f} MB",
-                    f"Estimated duration: {est.get('estimated_duration', '—')}",
+                    f"Investigation: {report.get('investigation_label', 'Unknown')}",
+                    f"Estimated files: {files_display}",
+                    f"Estimated size: {est.get('estimated_bytes', 0) / (1024 * 1024):.1f} MB"
+                    if est.get("estimated_bytes")
+                    else "Estimated size: Unknown",
+                    f"Estimated duration: {est.get('estimated_duration', 'Unknown')}",
+                    f"Acquisition coverage: {report.get('acquisition_coverage_percent', 0)}%",
                     "",
-                    "Pipeline: preparation → validation → connector → ADB → hash → parser → timeline → reports",
+                    f"Planned stages: {stage_text}",
+                    f"Skipped stages: {', '.join(skipped) if skipped else 'None'}",
                 ]
             )
         )
+
+    @property
+    def telemetry_queue(self) -> Optional[AcquisitionTelemetryQueue]:
+        return self._telemetry_queue
+
+    def stop_acquisition_telemetry(self) -> None:
+        self._stop_telemetry_controller()
 
     def _start_acquisition(self) -> None:
         investigation_type = self.investigation_combo.currentData() or DEFAULT_INVESTIGATION_TYPE
         self.acquire_progress.setValue(0)
         self.acquire_status.setText("Starting intelligent acquisition...")
-        self._acq_thread = QThread(self)
-        self._acq_worker = IntelligentAcquisitionWorker(self.manager, investigation_type, self.capability_report)
-        wrap_qthread_worker_run(self._acq_worker)
-        self._acq_worker.moveToThread(self._acq_thread)
-        self._acq_thread.started.connect(self._acq_worker.run)
-        self._acq_worker.progress.connect(self._on_acquire_progress)
-        self._acq_worker.telemetry.connect(self._on_acquire_telemetry)
-        self._acq_worker.log.connect(lambda m: self.acquire_detail.append(m))
-        self._acq_worker.finished.connect(self._on_acquire_finished)
-        self._acq_worker.failed.connect(self._on_acquire_failed)
-        self._acq_worker.finished.connect(self._acq_thread.quit)
-        self._acq_worker.failed.connect(self._acq_thread.quit)
+        self.acquire_detail.clear()
+
+        device_root = getattr(self.manager, "device_root", None)
+        log_path = None
+        if device_root is not None:
+            log_path = device_root / "logs" / "acquisition_ui.log"
+
+        self._telemetry_queue = AcquisitionTelemetryQueue()
+        self._telemetry_queue.push_progress(1, "Starting intelligent acquisition...")
+        self._telemetry_controller = AcquisitionTelemetryController(
+            self._telemetry_queue,
+            progress_bar=self.acquire_progress,
+            status_label=self.acquire_status,
+            log_edit=self.acquire_detail,
+            log_file_path=log_path,
+            parent=self,
+        )
+        self._telemetry_controller.start()
+
+        self._acq_thread = IntelligentAcquisitionThread(
+            self.manager,
+            investigation_type,
+            self.capability_report,
+            self._telemetry_queue,
+            parent=self,
+        )
+        connect_queued(self._acq_thread.finished_ok, self._on_acquire_finished)
+        connect_queued(self._acq_thread.failed, self._on_acquire_failed)
+        self._acq_thread.finished.connect(self._acq_thread.deleteLater)
         self._acq_thread.start()
 
-    def _on_acquire_progress(self, value: int, detail: str) -> None:
-        self.acquire_progress.setValue(value)
-        if detail:
-            self.acquire_status.setText(detail)
-
-    def _on_acquire_telemetry(self, telemetry) -> None:
-        self.acquire_progress.setValue(telemetry.percent)
-        remaining_bytes = max((telemetry.bytes_total or 0) - (telemetry.bytes_done or 0), 0)
-        overall_stage = getattr(telemetry, "overall_stage", "") or getattr(telemetry, "phase", "acquisition")
-        stage_percent = getattr(telemetry, "stage_percent", None)
-        lines = [
-            f"Overall progress: {telemetry.percent}%",
-            f"Current stage: {overall_stage}" + (f" ({stage_percent}%)" if stage_percent is not None else ""),
-            f"Collector: {telemetry.collector or '—'}",
-            f"Application: {getattr(telemetry, 'current_application', '') or '—'}",
-            f"Artifact: {getattr(telemetry, 'current_artifact', '') or '—'}",
-            f"File: {getattr(telemetry, 'current_file', '') or '—'}",
-            f"Transferred files: {getattr(telemetry, 'transferred_files', telemetry.files_done)}/{telemetry.files_total or '—'}",
-            f"Transferred bytes: {telemetry.bytes_done / (1024 * 1024):.1f} MB"
-            + (f" / {telemetry.bytes_total / (1024 * 1024):.1f} MB" if telemetry.bytes_total else ""),
-            f"Speed: {telemetry.speed_bytes_per_sec / (1024 * 1024):.2f} MB/s" if telemetry.speed_bytes_per_sec else "Speed: —",
-            f"ETA: {int(telemetry.eta_seconds)}s" if telemetry.eta_seconds else "ETA: —",
-            f"Elapsed: {getattr(telemetry, 'elapsed_seconds', 0):.0f}s",
-            f"Remaining: {remaining_bytes / (1024 * 1024):.1f} MB",
-        ]
-        self.acquire_status.setText("\n".join(lines))
+    def _stop_telemetry_controller(self) -> None:
+        if self._telemetry_controller is not None:
+            self._telemetry_controller.stop()
+            self._telemetry_controller = None
+        self._telemetry_queue = None
 
     def _on_acquire_finished(self, result: Dict[str, Any]) -> None:
-        self.acquire_progress.setValue(100)
-        self.acquire_status.setText("Acquisition complete.")
+        queue = getattr(self, "_telemetry_queue", None)
+        if queue is not None:
+            queue.push_progress(92, "Acquisition complete — finalizing…")
+        QTimer.singleShot(0, lambda: self._complete_acquisition_on_main_thread(result))
+
+    def _complete_acquisition_on_main_thread(self, result: Dict[str, Any]) -> None:
+        queue = getattr(self, "_telemetry_queue", None)
+        if queue is not None:
+            queue.push_progress(94, "Preparing completion summary…")
+        try:
+            current = int(self.acquire_progress.value())
+            self.acquire_progress.setValue(max(current, 94))
+        except (TypeError, AttributeError, ValueError):
+            pass
+        self.acquire_status.setText("Acquisition complete — finalizing…")
 
         if self.manager.should_prompt_connector_uninstall():
             choice = prompt_connector_uninstall(self)
@@ -629,12 +725,31 @@ class AcquisitionWizard(QDialog):
                 self.acquire_detail.append("[INFO] MFT-Pro Connector removed from device.")
             else:
                 self.acquire_detail.append("[INFO] MFT-Pro Connector kept installed.")
+            self._trim_acquire_detail()
 
+        log_lifecycle(ACQUISITION_COMPLETE)
         self.acquisition_finished.emit(result)
+
+    def finalize_wizard(self) -> None:
+        """Close the wizard dialog after the dashboard completion flow finishes."""
+        self._stop_telemetry_controller()
         self.accept()
 
+    def _trim_acquire_detail(self) -> None:
+        document = self.acquire_detail.document()
+        while document.blockCount() > 500:
+            cursor = QTextCursor(document.firstBlock())
+            cursor.select(QTextCursor.SelectionType.BlockUnderCursor)
+            cursor.removeSelectedText()
+            cursor.deletePreviousChar()
+
     def _on_acquire_failed(self, message: str) -> None:
+        self._stop_telemetry_controller()
         self.acquire_status.setText(f"Acquisition failed: {message}")
+        QTimer.singleShot(0, lambda: self._fail_acquisition_on_main_thread(message))
+
+    def _fail_acquisition_on_main_thread(self, message: str) -> None:
+        self.acquisition_finished.emit({"status": "error", "error": message})
 
     def _go_back(self) -> None:
         index = self.stack.currentIndex()

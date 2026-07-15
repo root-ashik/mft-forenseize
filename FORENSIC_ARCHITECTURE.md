@@ -2426,3 +2426,79 @@ Tests: `tests/test_phase831_acquisition_workflow.py`.
 ---
 
 *Last updated as part of Phase 8.3.1 — Acquisition Workflow Optimization.*
+
+---
+
+### 4.26 Production Stabilization (Phase 10.0)
+
+Phase 10.0 stops feature development and hardens acquisition for **real Android
+devices**. No new collectors, parsers, reports, or UI features.
+
+**Goals:** every acquisition finishes; no hangs, crashes, UI freezes, infinite ADB
+waits, or fabricated capability data.
+
+| Module | Role |
+|--------|------|
+| `adb_safety.py` | 15s ADB timeout cap, command JSONL log, no infinite retry |
+| `pipeline_audit.py` | START/END for every stage with thread, duration, warnings |
+| `debug_report.py` | Live `acquisition_debug_report.json` snapshot |
+
+**ADB safety:** every command logged with start/finish/duration/exit/stdout/stderr;
+timeout cancels process and acquisition continues.
+
+**Artifact safety:** `run_shell_path_exists` before every per-file `adb pull`;
+missing paths → `Status = Missing`, continue.
+
+**Progress:** percent derived only from completed bytes/files via
+`ProductionProgressEngine` + `WeightedProgressCalculator` (shared bands).
+
+**Watchdog:** stage duration warnings recorded; UI never blocked.
+
+**Debug report fields:** last/current stage, collector, artifact, ADB command,
+thread, progress, elapsed, memory, recent commands.
+
+Tests: `tests/test_phase100_stabilization.py`.
+
+---
+
+### 4.27 Universal Android Acquisition Engine (Phase 10.1)
+
+Phase 10.1 is the **final acquisition-engine phase** before WhatsApp parser work.
+It generalizes Motorola-tested acquisition into a production-grade framework that
+adapts to Android version, manufacturer, storage layout, and app sandbox paths.
+
+**No redesign** of Evidence DB, Timeline, Reports, Messaging parsers, or UI layout.
+
+| Module | Role |
+|--------|------|
+| `core/android/android_profile.py` | `AndroidProfile` — device identity + capabilities used everywhere |
+| `core/android/manufacturer_profiles.py` | Samsung, Motorola, Pixel, Xiaomi, OnePlus, Oppo, Vivo, Realme, Nothing |
+| `core/android/version_profiles.py` | Android 10–15 behaviour + test matrix |
+| `core/android/capability_matrix.py` | Per-collector support evaluation |
+| `core/android/storage_profiles.py` | `StorageLayout`, `StorageVolume` models |
+| `core/android/storage_discovery.py` | Dynamic internal/adopted/removable storage discovery |
+| `core/android/path_providers.py` | WhatsApp/Telegram/Signal/Browser path providers |
+| `core/android/compatibility_engine.py` | Builds profile + storage; concurrent ADB probes |
+| `core/android/acquisition_planner.py` | Pre-acquisition plan (`acquisition_plan.json`) |
+| `core/android/compatibility_report.py` | Device compatibility report writer |
+| `core/android/plan_progress.py` | Progress from planned vs completed bytes/files |
+
+**Acquisition flow (engine):**
+
+1. `CompatibilityEngine.build()` → `AndroidProfile`
+2. `discover_storage()` → `StorageLayout` (no hardcoded `/storage/emulated/0` only)
+3. Discovery inventory uses layout-derived paths
+4. `AcquisitionPlanner.build()` + `enrich_from_discovery()` → plan written before collectors
+5. `compatibility_report.json` generated
+6. Collectors use path providers via `CollectorContext.android_profile` / `storage_layout`
+7. Progress uses `PlanProgressCalculator` (plan bytes/files, no hardcoded %)
+
+**Collector rule (unchanged):** Discover → Exists? → Acquire → Validate → Hash → Evidence → Done; Missing → Continue (never abort pipeline).
+
+**ADB optimization:** `ADBCache` extended for getprop, mount, users, external storage.
+
+Tests: `tests/test_phase101_universal_android.py`.
+
+---
+
+*Last updated as part of Phase 10.1 — Universal Android Acquisition Engine.*

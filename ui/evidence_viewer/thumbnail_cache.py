@@ -43,7 +43,7 @@ class ThumbnailTask(QRunnable):
                 return
 
             kind = EvidenceClassifier.detect_file_kind(self.file_path)
-            if kind != "image":
+            if kind.lower() != "image":
                 return
 
             image = QImage(str(self.file_path))
@@ -99,7 +99,7 @@ class ThumbnailCache:
         path = Path(file_path)
         if not path.exists():
             return
-        if EvidenceClassifier.detect_file_kind(path) != "image":
+        if EvidenceClassifier.detect_file_kind(path).lower() != "image":
             return
         self._pending.add(evidence_id)
         task = ThumbnailTask(
