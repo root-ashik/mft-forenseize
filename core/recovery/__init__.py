@@ -1,6 +1,5 @@
-"""Deleted-data recovery (planned).
+"""Deleted-data recovery collectors and future carving extension points."""
 
-Reserved extension point for future carving/recovery of deleted evidence
-artifacts (e.g. deleted SMS, deleted media via filesystem/journal
-analysis). No recovery logic is implemented in this phase.
-"""
+from core.acquisition.deleted_recovery_collector import DeletedRecoveryCollector
+
+__all__ = ["DeletedRecoveryCollector"]

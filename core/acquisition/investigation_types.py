@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
-DEFAULT_INVESTIGATION_TYPE = "chat_investigation"
+DEFAULT_INVESTIGATION_TYPE = "full_device"
 
 
 @dataclass(frozen=True)
@@ -34,7 +34,6 @@ INVESTIGATION_TYPES: Dict[str, InvestigationType] = {
         label="Chat Investigation",
         description="Messaging apps, contacts, media, and downloads — browser and unrelated collectors disabled.",
         stages=CHAT_INVESTIGATION_STAGES,
-        is_default=True,
     ),
     "full_logical": InvestigationType(
         key="full_logical",
@@ -57,6 +56,31 @@ INVESTIGATION_TYPES: Dict[str, InvestigationType] = {
             "system_artifacts",
             "file_system_inventory",
         ),
+    ),
+    "full_device": InvestigationType(
+        key="full_device",
+        label="Full Device Acquisition",
+        description="Maximum coverage for varied Android devices — all stages, full storage sweep, and deleted-file recovery.",
+        stages=(
+            "device_information",
+            "installed_apps",
+            "contacts",
+            "media_files",
+            "downloads",
+            "documents",
+            "music",
+            "whatsapp_media",
+            "telegram_media",
+            "signal_media",
+            "messenger_media",
+            "instagram_media",
+            "browser_artifacts",
+            "system_artifacts",
+            "full_device_storage",
+            "deleted_file_recovery",
+            "file_system_inventory",
+        ),
+        is_default=True,
     ),
     "standard": InvestigationType(
         key="standard",
@@ -91,6 +115,9 @@ INVESTIGATION_TYPES: Dict[str, InvestigationType] = {
 def resolve_investigation_type(key: Optional[str] = None) -> InvestigationType:
     if key and key in INVESTIGATION_TYPES:
         return INVESTIGATION_TYPES[key]
+    for investigation in INVESTIGATION_TYPES.values():
+        if investigation.is_default:
+            return investigation
     return INVESTIGATION_TYPES[DEFAULT_INVESTIGATION_TYPE]
 
 

@@ -1,4 +1,4 @@
-"""Compact filter toolbar for the Evidence Viewer."""
+"""Compact filter toolbar for the Evidence Viewer — search bar + collapsible Filters panel."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
-    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -27,70 +26,88 @@ from ui.evidence_viewer.constants import (
 
 
 class FilterToolbar(QFrame):
-    """Top toolbar — search, quick filters, reset, export."""
+    """Search + single Filters button; all filter controls live in a hidden panel."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("card")
         self._change_handler: Optional[Callable[[], None]] = None
+        self._export_handler: Optional[Callable[[], None]] = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 6, 8, 6)
-        outer.setSpacing(4)
+        outer.setSpacing(6)
 
-        row1 = QHBoxLayout()
+        header = QHBoxLayout()
         self.search_box = QLineEdit()
         self.search_box.setPlaceholderText("Search filename, path, hash, category…")
         self.search_box.textChanged.connect(self._emit_change)
-        row1.addWidget(self.search_box, stretch=3)
+        header.addWidget(self.search_box, stretch=3)
+
+        self.filters_toggle_btn = QPushButton("Filters")
+        self.filters_toggle_btn.setCheckable(True)
+        self.filters_toggle_btn.toggled.connect(self._toggle_filters_panel)
+        header.addWidget(self.filters_toggle_btn)
+
+        self.reset_btn = QPushButton("Reset")
+        self.reset_btn.clicked.connect(self.reset_filters)
+        header.addWidget(self.reset_btn)
+
+        self.export_btn = QPushButton("Export")
+        self.export_btn.clicked.connect(self._export_clicked)
+        header.addWidget(self.export_btn)
+        outer.addLayout(header)
+
+        self.filters_panel = QWidget()
+        self.filters_panel.setVisible(False)
+        panel_layout = QGridLayout(self.filters_panel)
+        panel_layout.setContentsMargins(0, 4, 0, 0)
+        panel_layout.setHorizontalSpacing(8)
+        panel_layout.setVerticalSpacing(6)
 
         self.application_box = self._combo("Application", ["All Applications", "WhatsApp", "Telegram", "Signal", "Messenger", "Instagram", "Browser", "System"])
         self.category_box = self._combo("Category", list(CATEGORY_FILTER_OPTIONS))
         self.file_type_box = self._combo("File Type", ["All File Types", "Images", "Video", "Audio", "Document", "Database", "Log"])
         self.extension_box = self._combo("Extension", ["All Extensions"])
-        row1.addWidget(self.application_box[0])
-        row1.addWidget(self.application_box[1])
-        row1.addWidget(self.category_box[0])
-        row1.addWidget(self.category_box[1])
-        row1.addWidget(self.file_type_box[0])
-        row1.addWidget(self.file_type_box[1])
-        row1.addWidget(self.extension_box[0])
-        row1.addWidget(self.extension_box[1])
-        outer.addLayout(row1)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setMaximumHeight(72)
-        quick_host = QWidget()
-        quick_layout = QGridLayout(quick_host)
-        quick_layout.setContentsMargins(0, 0, 0, 0)
-        quick_layout.setHorizontalSpacing(8)
-        quick_layout.setVerticalSpacing(4)
-
         self.date_box = self._combo("Date", ["All Dates", "Today", "Last 7 Days", "Last 30 Days", "Last 90 Days"])
         self.status_box = self._combo("Status", ["All Status", "Bookmarked", "Recovered", "Deleted", "Parser Ready", "Hash Verified"])
         self.source_box = self._combo("Source", list(ACQUISITION_SOURCE_OPTIONS))
         self.whatsapp_box = self._combo("WhatsApp", list(WHATSAPP_FILTER_OPTIONS))
         self.sort_box = self._combo("Sort", ["Acquired", "Filename", "Size", "Created", "Modified", "Category", "Evidence ID"])
         self.sort_order_box = self._combo("Order", ["Descending", "Ascending"])
+        self.size_box = self._combo("Size", ["All Sizes", "< 1 MB", "1–10 MB", "10–100 MB", "> 100 MB"])
 
         self.hash_box = QLineEdit()
         self.hash_box.setPlaceholderText("SHA256 / MD5")
         self.hash_box.textChanged.connect(self._emit_change)
 
-        self.size_box = self._combo("Size", ["All Sizes", "< 1 MB", "1–10 MB", "10–100 MB", "> 100 MB"])
+        panel_layout.addWidget(self.application_box[0], 0, 0)
+        panel_layout.addWidget(self.application_box[1], 0, 1)
+        panel_layout.addWidget(self.category_box[0], 0, 2)
+        panel_layout.addWidget(self.category_box[1], 0, 3)
+        panel_layout.addWidget(self.file_type_box[0], 0, 4)
+        panel_layout.addWidget(self.file_type_box[1], 0, 5)
 
-        quick_layout.addWidget(QLabel("Quick Filters"), 0, 0)
-        quick_layout.addWidget(self.date_box[1], 0, 1)
-        quick_layout.addWidget(self.status_box[1], 0, 2)
-        quick_layout.addWidget(self.source_box[1], 0, 3)
-        quick_layout.addWidget(self.whatsapp_box[1], 0, 4)
-        quick_layout.addWidget(self.hash_box, 0, 5)
-        quick_layout.addWidget(self.size_box[1], 0, 6)
-        quick_layout.addWidget(self.sort_box[1], 0, 7)
-        quick_layout.addWidget(self.sort_order_box[1], 0, 8)
+        panel_layout.addWidget(self.date_box[0], 1, 0)
+        panel_layout.addWidget(self.date_box[1], 1, 1)
+        panel_layout.addWidget(self.status_box[0], 1, 2)
+        panel_layout.addWidget(self.status_box[1], 1, 3)
+        panel_layout.addWidget(self.source_box[0], 1, 4)
+        panel_layout.addWidget(self.source_box[1], 1, 5)
 
+        panel_layout.addWidget(self.whatsapp_box[0], 2, 0)
+        panel_layout.addWidget(self.whatsapp_box[1], 2, 1)
+        panel_layout.addWidget(QLabel("Hash"), 2, 2)
+        panel_layout.addWidget(self.hash_box, 2, 3)
+        panel_layout.addWidget(self.size_box[0], 2, 4)
+        panel_layout.addWidget(self.size_box[1], 2, 5)
+
+        panel_layout.addWidget(self.sort_box[0], 3, 0)
+        panel_layout.addWidget(self.sort_box[1], 3, 1)
+        panel_layout.addWidget(self.sort_order_box[0], 3, 2)
+        panel_layout.addWidget(self.sort_order_box[1], 3, 3)
+
+        flags_row = QHBoxLayout()
         self.chk_bookmarked = QCheckBox("Bookmarked")
         self.chk_recovered = QCheckBox("Recovered")
         self.chk_deleted = QCheckBox("Deleted")
@@ -98,34 +115,26 @@ class FilterToolbar(QFrame):
         self.chk_hash_verified = QCheckBox("Hash Verified")
         self.chk_timeline = QCheckBox("Timeline Linked")
         self.chk_conversation = QCheckBox("Conversation Linked")
-        for idx, checkbox in enumerate(
-            [
-                self.chk_bookmarked,
-                self.chk_recovered,
-                self.chk_deleted,
-                self.chk_parser_ready,
-                self.chk_hash_verified,
-                self.chk_timeline,
-                self.chk_conversation,
-            ]
+        for checkbox in (
+            self.chk_bookmarked,
+            self.chk_recovered,
+            self.chk_deleted,
+            self.chk_parser_ready,
+            self.chk_hash_verified,
+            self.chk_timeline,
+            self.chk_conversation,
         ):
             checkbox.toggled.connect(self._emit_change)
-            quick_layout.addWidget(checkbox, 1, idx)
+            flags_row.addWidget(checkbox)
+        flags_host = QWidget()
+        flags_host.setLayout(flags_row)
+        panel_layout.addWidget(flags_host, 4, 0, 1, 6)
 
-        scroll.setWidget(quick_host)
-        outer.addWidget(scroll)
+        outer.addWidget(self.filters_panel)
 
-        actions = QHBoxLayout()
-        self.reset_btn = QPushButton("Reset Filters")
-        self.reset_btn.clicked.connect(self.reset_filters)
-        self.export_btn = QPushButton("Export Current View")
-        self.export_btn.clicked.connect(self._export_clicked)
-        actions.addWidget(self.reset_btn)
-        actions.addWidget(self.export_btn)
-        actions.addStretch()
-        outer.addLayout(actions)
-
-        self._export_handler: Optional[Callable[[], None]] = None
+    def _toggle_filters_panel(self, visible: bool) -> None:
+        self.filters_panel.setVisible(visible)
+        self.filters_toggle_btn.setText("Hide Filters" if visible else "Filters")
 
     def _combo(self, label: str, items: list) -> tuple[QLabel, QComboBox]:
         combo = QComboBox()
@@ -217,7 +226,7 @@ class FilterToolbar(QFrame):
         self.hash_box.clear()
         for combo in widgets[2:]:
             combo.setCurrentIndex(0)
-        for checkbox in [
+        for checkbox in (
             self.chk_bookmarked,
             self.chk_recovered,
             self.chk_deleted,
@@ -225,7 +234,7 @@ class FilterToolbar(QFrame):
             self.chk_hash_verified,
             self.chk_timeline,
             self.chk_conversation,
-        ]:
+        ):
             checkbox.blockSignals(True)
             checkbox.setChecked(False)
             checkbox.blockSignals(False)

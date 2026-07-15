@@ -407,6 +407,12 @@ class ExtractionManager:
     def extract_system_artifacts(self) -> Dict[str, Any]:
         return self.engine.system_artifacts_collector.safe_collect()
 
+    def extract_full_device_storage(self) -> Dict[str, Any]:
+        return self.engine.full_storage_collector.safe_collect()
+
+    def extract_deleted_file_recovery(self) -> Dict[str, Any]:
+        return self.engine.deleted_recovery_collector.safe_collect()
+
     def extract_file_system_inventory(self) -> Dict[str, Any]:
         return self.engine.inventory_collector.safe_collect()
 
@@ -432,6 +438,8 @@ class ExtractionManager:
             "instagram_media": self.extract_instagram_media,
             "browser_artifacts": self.extract_browser_artifacts,
             "system_artifacts": self.extract_system_artifacts,
+            "full_device_storage": self.extract_full_device_storage,
+            "deleted_file_recovery": self.extract_deleted_file_recovery,
             "file_system_inventory": self.extract_file_system_inventory,
         }
 

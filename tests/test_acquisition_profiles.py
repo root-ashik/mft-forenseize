@@ -20,21 +20,22 @@ class AcquisitionProfileTests(unittest.TestCase):
         stages = resolve_stages("standard")
         self.assertEqual([stage.name for stage in stages], [name for name in STAGE_ORDER if name in STANDARD_STAGES])
 
-    def test_full_logical_profile_matches_original_fifteen_stage_pipeline(self) -> None:
+    def test_full_logical_profile_matches_seventeen_stage_pipeline(self) -> None:
         stages = resolve_stages("full_logical")
         self.assertEqual([stage.name for stage in stages], list(FULL_LOGICAL_STAGES))
+        self.assertEqual(len(stages), 17)
         by_name = {stage.name: stage for stage in stages}
         self.assertEqual((by_name["whatsapp_media"].start_percent, by_name["whatsapp_media"].end_percent), (90, 91))
-        self.assertEqual((by_name["telegram_media"].start_percent, by_name["telegram_media"].end_percent), (91, 92))
-        self.assertEqual((by_name["signal_media"].start_percent, by_name["signal_media"].end_percent), (92, 93))
-        self.assertEqual((by_name["messenger_media"].start_percent, by_name["messenger_media"].end_percent), (93, 94))
-        self.assertEqual((by_name["instagram_media"].start_percent, by_name["instagram_media"].end_percent), (94, 95))
-        self.assertEqual((by_name["browser_artifacts"].start_percent, by_name["browser_artifacts"].end_percent), (95, 97))
-        self.assertEqual((by_name["system_artifacts"].start_percent, by_name["system_artifacts"].end_percent), (97, 98))
-        self.assertEqual((by_name["file_system_inventory"].start_percent, by_name["file_system_inventory"].end_percent), (98, 100))
+        self.assertEqual((by_name["browser_artifacts"].start_percent, by_name["browser_artifacts"].end_percent), (95, 96))
+        self.assertEqual((by_name["full_device_storage"].start_percent, by_name["full_device_storage"].end_percent), (97, 98))
+        self.assertEqual((by_name["deleted_file_recovery"].start_percent, by_name["deleted_file_recovery"].end_percent), (98, 99))
+        self.assertEqual((by_name["file_system_inventory"].start_percent, by_name["file_system_inventory"].end_percent), (99, 100))
 
-    def test_default_profile_is_full_logical(self) -> None:
-        self.assertEqual([stage.name for stage in resolve_stages()], list(FULL_LOGICAL_STAGES))
+    def test_default_profile_is_full_device(self) -> None:
+        from core.acquisition.profiles import DEFAULT_PROFILE, FULL_DEVICE_STAGES
+
+        self.assertEqual(DEFAULT_PROFILE, "full_device")
+        self.assertEqual([stage.name for stage in resolve_stages()], list(FULL_DEVICE_STAGES))
 
     def test_custom_profile_resolves_requested_stages_in_pipeline_order(self) -> None:
         stages = resolve_stages("custom", custom_stages=["file_system_inventory", "device_information"])

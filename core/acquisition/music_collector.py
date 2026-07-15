@@ -15,17 +15,23 @@ class MusicCollector(BaseCollector):
     RELATIVE_PATH = "Music"
 
     def get_remote_roots(self) -> List[str]:
-        return [f"{self.ctx.storage_root}/{self.RELATIVE_PATH}"]
+        return [f"{root.rstrip('/')}/{self.RELATIVE_PATH}" for root in self._accessible_storage_roots()]
 
     def collect(self) -> Dict[str, Any]:
         target_dir = self._ensure_dir(self.ctx.evidence_root / "audio")
-        remote_path = self.get_remote_roots()[0]
         try:
-            self.ctx.diagnostic("INFO", f"Music: pull START -> {remote_path}")
-            pulled = self._pull_remote_path(remote_path, target_dir, stage_label="Music", source_hint=remote_path)
-            self.ctx.diagnostic("INFO", f"Music: pull END -> {remote_path} success={pulled}")
-            if not pulled:
-                raise RuntimeError("Music extraction failed")
+            for remote_path in self.get_remote_roots():
+                self.ctx.diagnostic("INFO", f"Music: pull START -> {remote_path}")
+                volume_tag = remote_path.strip("/").replace("/", "_")[:48] or "music"
+                pulled = self._pull_remote_path(
+                    remote_path,
+                    target_dir / volume_tag,
+                    stage_label="Music",
+                    source_hint=remote_path,
+                )
+                self.ctx.diagnostic("INFO", f"Music: pull END -> {remote_path} success={pulled}")
+                if not pulled:
+                    raise RuntimeError(f"Music extraction failed for {remote_path}")
             self.ctx.write_log("extract_music", "success")
             self.ctx.log("SUCCESS", f"Music saved to {target_dir}")
             return {"status": "success", "path": str(target_dir), "logs": [self.ctx.log("INFO", "Extracting music")]}

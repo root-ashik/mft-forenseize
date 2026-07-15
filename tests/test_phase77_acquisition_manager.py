@@ -18,9 +18,10 @@ from core.acquisition.quality_score import build_chat_readiness_report, build_qu
 
 
 class InvestigationTypeTests(unittest.TestCase):
-    def test_default_is_chat_investigation(self) -> None:
+    def test_default_is_full_device(self) -> None:
         resolved = resolve_investigation_type(None)
         self.assertEqual(resolved.key, DEFAULT_INVESTIGATION_TYPE)
+        self.assertEqual(resolved.key, "full_device")
         self.assertTrue(resolved.is_default)
 
 

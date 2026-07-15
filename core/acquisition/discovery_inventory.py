@@ -90,6 +90,12 @@ def discovery_paths_from_layout(storage_layout: "StorageLayout") -> List[str]:
 
         "Documents",
 
+        "Recordings",
+
+        "LOST.DIR",
+
+        "Screenshots",
+
         "Android/media",
 
         "Android/data",

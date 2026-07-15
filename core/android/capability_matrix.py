@@ -22,6 +22,8 @@ COLLECTOR_REQUIREMENTS: Dict[str, Tuple[str, ...]] = {
     "music": ("shell", "storage"),
     "browser_artifacts": ("shell", "storage"),
     "system_artifacts": ("shell",),
+    "full_device_storage": ("shell", "storage"),
+    "deleted_file_recovery": ("shell", "storage"),
     "file_system_inventory": ("shell", "storage"),
 }
 

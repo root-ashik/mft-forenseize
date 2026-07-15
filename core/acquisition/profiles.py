@@ -39,9 +39,11 @@ STAGE_CATALOG: Dict[str, StageDefinition] = {
     "signal_media": StageDefinition("signal_media", "Signal", 92, 93),
     "messenger_media": StageDefinition("messenger_media", "Messenger", 93, 94),
     "instagram_media": StageDefinition("instagram_media", "Instagram", 94, 95),
-    "browser_artifacts": StageDefinition("browser_artifacts", "Browser Artifacts", 95, 97),
-    "system_artifacts": StageDefinition("system_artifacts", "System Artifacts", 97, 98),
-    "file_system_inventory": StageDefinition("file_system_inventory", "Inventory", 98, 100),
+    "browser_artifacts": StageDefinition("browser_artifacts", "Browser Artifacts", 95, 96),
+    "system_artifacts": StageDefinition("system_artifacts", "System Artifacts", 96, 97),
+    "full_device_storage": StageDefinition("full_device_storage", "Full Device Storage", 97, 98),
+    "deleted_file_recovery": StageDefinition("deleted_file_recovery", "Deleted Recovery", 98, 99),
+    "file_system_inventory": StageDefinition("file_system_inventory", "Inventory", 99, 100),
 }
 
 #: Pipeline order used to normalize any profile's stage list, regardless
@@ -71,16 +73,22 @@ STANDARD_STAGES: Tuple[str, ...] = (
     "file_system_inventory",
 )
 
-#: Everything -- identical to the original Phase 1 full pipeline.
+#: Everything -- identical to the original Phase 1 full pipeline plus
+#: full-storage sweep and deleted-file recovery for multi-device testing.
 FULL_LOGICAL_STAGES: Tuple[str, ...] = STAGE_ORDER
+
+#: Maximum coverage for varied Android devices: all artifact stages plus
+#: a full shared-storage pull and deleted/trash recovery pass.
+FULL_DEVICE_STAGES: Tuple[str, ...] = STAGE_ORDER
 
 PROFILES: Dict[str, Tuple[str, ...]] = {
     "quick": QUICK_STAGES,
     "standard": STANDARD_STAGES,
     "full_logical": FULL_LOGICAL_STAGES,
+    "full_device": FULL_DEVICE_STAGES,
 }
 
-DEFAULT_PROFILE = "full_logical"
+DEFAULT_PROFILE = "full_device"
 
 
 class UnknownAcquisitionProfileError(ValueError):

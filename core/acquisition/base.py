@@ -200,6 +200,14 @@ class BaseCollector:
         """
         return []
 
+    def _accessible_storage_roots(self) -> List[str]:
+        """All user-accessible storage roots for this device (primary + SD)."""
+        if self.ctx.storage_layout is not None:
+            roots = self.ctx.storage_layout.unique_accessible_roots()
+            if roots:
+                return roots
+        return [self.ctx.storage_root.rstrip("/")]
+
     # -- filesystem helpers ---------------------------------------------
 
     def _ensure_dir(self, path: Path) -> Path:

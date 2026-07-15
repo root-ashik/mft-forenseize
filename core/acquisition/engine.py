@@ -34,7 +34,10 @@ from core.acquisition.pipeline_audit import pipeline_audit
 from core.acquisition.coverage import build_coverage_report, write_coverage_report
 from core.acquisition.device_collector import DeviceCollector
 from core.acquisition.discovery import discover_storage_root, run_discovery_pass
+from core.acquisition.deleted_recovery_collector import DeletedRecoveryCollector
 from core.acquisition.discovery_inventory import build_discovery_inventory
+from core.acquisition.disk_guard import check_host_disk_space
+from core.acquisition.full_storage_collector import FullStorageCollector
 from core.acquisition.discovery_session import DiscoverySession
 from core.acquisition.diagnostics import AcquisitionDiagnosticsCollector, write_acquisition_diagnostics
 from core.acquisition.diagnostics_report import build_acquisition_diagnostics_report
@@ -167,6 +170,8 @@ class AcquisitionEngine:
         self.instagram_collector = InstagramCollector(self.context)
         self.browser_artifacts_collector = BrowserArtifactsCollector(self.context)
         self.system_artifacts_collector = SystemArtifactsCollector(self.context)
+        self.full_storage_collector = FullStorageCollector(self.context)
+        self.deleted_recovery_collector = DeletedRecoveryCollector(self.context)
         self.inventory_collector = InventoryCollector(self.context)
 
         self.collectors: Dict[str, BaseCollector] = {
@@ -186,6 +191,8 @@ class AcquisitionEngine:
                 self.instagram_collector,
                 self.browser_artifacts_collector,
                 self.system_artifacts_collector,
+                self.full_storage_collector,
+                self.deleted_recovery_collector,
                 self.inventory_collector,
             )
         }
@@ -679,6 +686,12 @@ class AcquisitionEngine:
         self._write_json(self.device_root / "discovery_inventory.json", discovery_inventory)
         discovered_files_total = int(discovery_inventory.get("total_estimated_files") or 0)
         discovered_bytes_total = int(discovery_inventory.get("total_estimated_bytes") or 0)
+
+        disk_report = check_host_disk_space(self.device_root, discovery_inventory)
+        self._write_json(self.device_root / "disk_space_report.json", disk_report.as_dict())
+        self._diagnostic("INFO" if disk_report.ok else "WARNING", disk_report.message)
+        if not disk_report.ok:
+            self._log("WARNING", disk_report.message)
 
         queue_payload = acquisition_queue or build_acquisition_queue(
             capability_report or {"total_estimated_files": discovered_files_total, "total_estimated_bytes": discovered_bytes_total},
