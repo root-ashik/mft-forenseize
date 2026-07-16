@@ -52,7 +52,7 @@ TELEGRAM_PACKAGES: Dict[str, TelegramPackageConfig] = {
         app_key="telegram_x",
         display_name="Telegram X",
         media_folder_name="Telegram",
-        active=False,
+        active=True,
     ),
 }
 
@@ -73,7 +73,11 @@ DATABASE_FILENAMES: Tuple[str, ...] = (
     "telegram.db",
 )
 
+DATABASE_SIDECAR_SUFFIXES: Tuple[str, ...] = ("-wal", "-shm", "-journal")
+
 KNOWN_DATABASE_NAMES: Tuple[str, ...] = ("cache4.db", "maincache.db", "telegram.db")
+
+ACCOUNT_FOLDER_PREFIX = "account"
 
 
 def iter_active_packages() -> Iterator[TelegramPackageConfig]:
@@ -125,6 +129,15 @@ def artifact_targets(
             key=f"{pkg}.media",
             label=f"{package.display_name} Media",
             remote_paths=tuple(media_paths),
+            evidence_subfolder="telegram_media",
+        ),
+        TelegramArtifactTarget(
+            key=f"{pkg}.trash",
+            label=f"{package.display_name} Trash",
+            remote_paths=(
+                f"{media_root}/.Trash",
+                f"{legacy_media_root}/.Trash",
+            ),
             evidence_subfolder="telegram_media",
         ),
         TelegramArtifactTarget(

@@ -33,12 +33,14 @@ from database.case_manager import get_device_record, load_case
 from database.repositories.acquisition_repository import AcquisitionRepository
 from database.repositories.bookmark_repository import BookmarkRepository
 from database.repositories.note_repository import NoteRepository
-from ui.evidence_viewer.category_tree import CategoryTreePanel
+from ui.evidence_viewer.artifact_sidebar import ArtifactSidebar
+from ui.evidence_viewer.source_browser import SourceBrowser
+from ui.evidence_viewer.stats_dashboard import StatsDashboard
 from ui.evidence_viewer.constants import DEBOUNCE_MS
 from ui.evidence_viewer.evidence_table import EvidenceTableView
 from ui.evidence_viewer.filter_toolbar import FilterToolbar
 from ui.evidence_viewer.preview_panel import PreviewPanel
-from ui.evidence_viewer.query_builder import build_evidence_query_kwargs, resolve_sort_order_by
+from ui.evidence_viewer.query_builder import build_evidence_query_kwargs, resolve_evidence_file_path, resolve_sort_order_by
 from ui.evidence_viewer.status_bar import EvidenceStatusBar
 from ui.evidence_viewer.thumbnail_cache import ThumbnailCache
 from ui.evidence_viewer.workers import EvidenceQueryWorker
@@ -68,6 +70,7 @@ class EvidenceViewer(QMainWindow):
     """Three-pane evidence browser optimized for large cases."""
 
     start_acquisition_requested = Signal()
+    open_fullscreen_requested = Signal(dict, object)
 
     def __init__(
         self,
@@ -75,12 +78,16 @@ class EvidenceViewer(QMainWindow):
         device_uid: Optional[str] = None,
         db_path: Optional[str] = None,
         focus_evidence_id: Optional[int] = None,
+        *,
+        embedded: bool = False,
     ):
         super().__init__()
         self.case_number = case_number
         self.device_uid = device_uid
         self._db_path = db_path
         self._pending_focus_evidence_id = focus_evidence_id
+        self._embedded = embedded
+        self._hide_category_nav = False
 
         self.evidence_manager = EvidenceManager(db_path)
         self.evidence_repository = self.evidence_manager.repository
@@ -116,13 +123,28 @@ class EvidenceViewer(QMainWindow):
         """Reload evidence database state without restarting the application."""
         self._load_data()
 
+    def set_workspace_mode(self, *, hide_category_nav: bool = False, hide_stats: bool = False) -> None:
+        """Tune layout when embedded in the main investigation workspace."""
+        self._hide_category_nav = hide_category_nav
+        if hasattr(self, "category_panel"):
+            self.category_panel.setVisible(not hide_category_nav)
+        if hasattr(self, "stats_dashboard"):
+            self.stats_dashboard.setVisible(not hide_stats)
+
+    def detach_workspace_widget(self) -> tuple[QWidget, QWidget]:
+        """Return (central, status_bar) for embedding in Dashboard workspace."""
+        central = self.takeCentralWidget()
+        status = self.statusBar()
+        status.setParent(None)
+        return central, status
+
     def _thumbnail_cache_root(self) -> Path:
         if self.case_number:
             return Path(__file__).resolve().parents[2] / "cases" / self.case_number / ".thumbnails"
         return Path(__file__).resolve().parents[2] / "cases" / ".thumbnails"
 
     def _build_ui(self) -> None:
-        self.setWindowTitle("MFT-Pro Evidence Viewer")
+        self.setWindowTitle("MFT-Pro Evidence Explorer")
         self.resize(1400, 820)
         self.setMinimumSize(1100, 680)
 
@@ -149,9 +171,9 @@ class EvidenceViewer(QMainWindow):
         layout.setContentsMargins(12, 8, 12, 8)
 
         title_block = QVBoxLayout()
-        title = QLabel("Evidence Viewer")
+        title = QLabel("Evidence Explorer")
         title.setObjectName("page-title")
-        subtitle = QLabel("Forensic evidence review workspace")
+        subtitle = QLabel("Artifact-centric forensic investigation workspace")
         subtitle.setObjectName("subtitle")
         title_block.addWidget(title)
         title_block.addWidget(subtitle)
@@ -226,6 +248,10 @@ class EvidenceViewer(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
+        self.stats_dashboard = StatsDashboard(page)
+        self.stats_dashboard.category_selected.connect(self._on_dashboard_card_selected)
+        layout.addWidget(self.stats_dashboard)
+
         self.filter_toolbar = FilterToolbar(page)
         self.filter_toolbar.set_change_handler(self._schedule_filter)
         self.filter_toolbar.set_export_handler(self._export_current_view)
@@ -234,21 +260,42 @@ class EvidenceViewer(QMainWindow):
         splitter = QSplitter(Qt.Horizontal, page)
         splitter.setHandleWidth(6)
         splitter.setChildrenCollapsible(False)
-        self.category_panel = CategoryTreePanel(page)
-        self.category_panel.set_scope_handler(self._on_scope_changed)
+        self.category_panel = ArtifactSidebar(page)
+        self.category_panel.category_changed.connect(self._on_scope_changed)
         splitter.addWidget(self.category_panel)
 
-        self.evidence_table = EvidenceTableView(self.evidence_repository, self.thumbnail_cache, page)
+        center_panel = QWidget(page)
+        center_layout = QVBoxLayout(center_panel)
+        center_layout.setContentsMargins(0, 0, 0, 0)
+        center_layout.setSpacing(4)
+        self.source_browser = SourceBrowser(center_panel)
+        self.source_browser.source_selected.connect(self._on_source_selected)
+        self.source_browser.show_all_requested.connect(self._on_show_all_sources)
+        center_layout.addWidget(self.source_browser)
+        self.evidence_table = EvidenceTableView(
+            self.evidence_repository,
+            self.thumbnail_cache,
+            center_panel,
+            device_root=self._device_root(),
+        )
         self.evidence_table.selection_changed.connect(self._on_record_selected)
         self.evidence_table.open_requested.connect(self._on_record_open)
-        splitter.addWidget(self.evidence_table)
+        center_layout.addWidget(self.evidence_table, stretch=1)
+        splitter.addWidget(center_panel)
 
         self.preview_panel = PreviewPanel(page)
+        self.preview_panel.set_device_root(self._device_root())
+        self.preview_panel.set_action_handlers(
+            bookmark_handler=self._toggle_bookmark,
+            export_handler=self._export_single_record,
+            open_folder_handler=self._open_record_folder,
+        )
         splitter.addWidget(self.preview_panel)
 
-        splitter.setStretchFactor(0, 2)
-        splitter.setStretchFactor(1, 6)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 7)
         splitter.setStretchFactor(2, 3)
+        splitter.setSizes([200, 760, 340])
         layout.addWidget(splitter, stretch=1)
         return page
 
@@ -261,6 +308,12 @@ class EvidenceViewer(QMainWindow):
         if not self.case_number:
             return None
         return self._cases_root() / self.case_number
+
+    def _device_root(self) -> Optional[Path]:
+        if not self.case_number or not self.device_uid:
+            return None
+        root = self._cases_root() / self.case_number / "devices" / self.device_uid
+        return root if root.exists() else None
 
     def _run_legacy_migration_if_needed(self) -> None:
         case_root = self._case_root()
@@ -293,6 +346,9 @@ class EvidenceViewer(QMainWindow):
 
         self._refresh_acquisition_status()
         self._refresh_header_context()
+        device_root = self._device_root()
+        self.preview_panel.set_device_root(device_root)
+        self.evidence_table.set_device_root(device_root)
 
         if self.total_evidence_count:
             self.content_stack.setCurrentIndex(1)
@@ -308,24 +364,39 @@ class EvidenceViewer(QMainWindow):
             self.content_stack.setCurrentIndex(0)
 
     def _refresh_tree(self) -> None:
-        device_label = self.device_uid or "All Devices"
-        if not self.device_uid and self.case_number:
-            device_uids = self.evidence_repository.list_distinct_device_uids(self.case_number)
-            if len(device_uids) > 1:
-                device_label = f"All Devices ({len(device_uids)})"
-        bookmarked_count = self.evidence_repository.count(
-            case_number=self.case_number, device_uid=self.device_uid, bookmark_flag=True
-        )
         category_counts = self.evidence_repository.count_by_category(
             case_number=self.case_number, device_uid=self.device_uid
         )
+        bookmarked_count = self.evidence_repository.count(
+            case_number=self.case_number, device_uid=self.device_uid, bookmark_flag=True
+        )
+        deleted_count = self.evidence_repository.count(
+            case_number=self.case_number, device_uid=self.device_uid, deleted_flag=True
+        )
+        recovered_count = self.evidence_repository.count(
+            case_number=self.case_number, device_uid=self.device_uid, recovered_flag=True
+        )
+        timeline_count = self.evidence_repository.count(
+            case_number=self.case_number, device_uid=self.device_uid, timeline_linked=True
+        )
         self.category_panel.rebuild(
-            case_number=self.case_number or "Case",
-            device_label=device_label,
+            category_counts=category_counts,
             total_count=self.total_evidence_count,
             bookmarked_count=bookmarked_count,
-            category_counts=category_counts,
+            deleted_count=deleted_count,
+            recovered_count=recovered_count,
+            timeline_count=timeline_count,
         )
+        self.stats_dashboard.rebuild(
+            category_counts=category_counts,
+            total_count=self.total_evidence_count,
+            bookmarked_count=bookmarked_count,
+            deleted_count=deleted_count,
+            recovered_count=recovered_count,
+        )
+        artifact_key = (self.selected_scope or {}).get("artifact_category", "all")
+        self.stats_dashboard.highlight(artifact_key if artifact_key != "all" else None)
+        self.source_browser.rebuild(artifact_key, category_counts=category_counts)
 
     def _current_query(self) -> tuple[Dict[str, Any], str]:
         state = dict(self.filter_toolbar.filter_state())
@@ -390,6 +461,7 @@ class EvidenceViewer(QMainWindow):
     def _enter_whatsapp_key(self) -> None:
         from ui.whatsapp_backup_prepare import prompt_whatsapp_backup_key, save_hex_key, device_root_from_evidence, evidence_root_for_device
         from ui.whatsapp_prepare_worker import run_whatsapp_prepare_async
+        from ui.widget_guard import WidgetGuard
 
         if not self.case_number:
             QMessageBox.warning(self, "WhatsApp Key", "No case is loaded.")
@@ -405,20 +477,19 @@ class EvidenceViewer(QMainWindow):
             return
 
         save_hex_key(device_root_from_evidence(evidence_root), hex_key)
-        self.conversations_btn.setEnabled(False)
-        self.whatsapp_key_btn.setEnabled(False)
+        guard = WidgetGuard(self.conversations_btn, self.whatsapp_key_btn)
+        guard.__enter__()
 
         def _on_done(ready: bool, message: str) -> None:
-            self.conversations_btn.setEnabled(True)
-            self.whatsapp_key_btn.setEnabled(True)
-            if not ready and message:
-                QMessageBox.information(self, "WhatsApp Backup", message)
+            guard.restore()
+            if not ready:
                 return
-            QMessageBox.information(
-                self,
-                "WhatsApp Backup",
-                "Backup key saved and chats prepared.\n\nClick Conversations to view chats.",
-            )
+            if ready and not message:
+                QMessageBox.information(
+                    self,
+                    "WhatsApp Backup",
+                    "Backup key saved and chats prepared.\n\nClick Conversations to view chats.",
+                )
 
         run_whatsapp_prepare_async(
             self,
@@ -431,22 +502,19 @@ class EvidenceViewer(QMainWindow):
         )
 
     def _open_conversations(self) -> None:
-        from ui.conversation_viewer import ConversationViewer
         from ui.whatsapp_prepare_worker import run_whatsapp_prepare_async
+        from ui.widget_guard import WidgetGuard
 
         if not self.case_number:
             QMessageBox.warning(self, "Conversations", "No case is loaded.")
             return
 
-        self.conversations_btn.setEnabled(False)
-        self.whatsapp_key_btn.setEnabled(False)
+        guard = WidgetGuard(self.conversations_btn, self.whatsapp_key_btn)
+        guard.__enter__()
 
         def _on_prepared(ready: bool, message: str) -> None:
-            self.conversations_btn.setEnabled(True)
-            self.whatsapp_key_btn.setEnabled(True)
+            guard.restore()
             if not ready:
-                if message:
-                    QMessageBox.information(self, "WhatsApp Backup", message)
                 return
             self._show_conversation_viewer()
 
@@ -458,8 +526,7 @@ class EvidenceViewer(QMainWindow):
             on_complete=_on_prepared,
             progress_title="Loading Conversations",
         ):
-            self.conversations_btn.setEnabled(True)
-            self.whatsapp_key_btn.setEnabled(True)
+            guard.restore()
 
     def _show_conversation_viewer(self) -> None:
         from ui.conversation_viewer import ConversationViewer
@@ -486,6 +553,55 @@ class EvidenceViewer(QMainWindow):
 
     def _on_scope_changed(self, scope: Dict[str, Any]) -> None:
         self.selected_scope = scope
+        category_counts = self.evidence_repository.count_by_category(
+            case_number=self.case_number, device_uid=self.device_uid
+        )
+        artifact_key = scope.get("artifact_category", "all")
+        self.stats_dashboard.highlight(artifact_key if artifact_key != "all" else None)
+        self.source_browser.rebuild(artifact_key, category_counts=category_counts)
+        self.source_browser.clear_selection()
+        self._schedule_filter()
+
+    def focus_investigation(self, category_key: str, source_key: Optional[str] = None) -> None:
+        """Jump to an artifact category (and optional source) from the main app sidebar."""
+        from ui.evidence_viewer.artifact_categories import scope_for_investigation_category, scope_for_source
+
+        category_counts = self.evidence_repository.count_by_category(
+            case_number=self.case_number,
+            device_uid=self.device_uid,
+        )
+        if source_key:
+            self.selected_scope = scope_for_source(category_key, source_key)
+        else:
+            self.selected_scope = scope_for_investigation_category(category_key)
+
+        if category_key in getattr(self.category_panel, "_buttons", {}):
+            self.category_panel._active_key = category_key
+            for key, button in self.category_panel._buttons.items():
+                button.setChecked(key == category_key)
+
+        self.stats_dashboard.highlight(category_key if category_key != "all" else None)
+        self.source_browser.rebuild(category_key, category_counts=category_counts)
+        if source_key:
+            if not self.source_browser.select_source(source_key):
+                self.source_browser.clear_selection()
+        else:
+            self.source_browser.clear_selection()
+        self._schedule_filter()
+
+    def _on_dashboard_card_selected(self, card_key: str) -> None:
+        self.category_panel.set_active(card_key)
+
+    def _on_source_selected(self, scope: Dict[str, Any]) -> None:
+        self.selected_scope = scope
+        self._schedule_filter()
+
+    def _on_show_all_sources(self) -> None:
+        from ui.evidence_viewer.artifact_categories import scope_for_investigation_category
+
+        artifact_key = (self.selected_scope or {}).get("artifact_category", "all")
+        self.selected_scope = scope_for_investigation_category(artifact_key)
+        self.source_browser.clear_selection()
         self._schedule_filter()
 
     def _on_thumbnail_ready(self, evidence_id: int, icon) -> None:
@@ -497,7 +613,53 @@ class EvidenceViewer(QMainWindow):
         self._update_status_bar(selected_count=len(self.evidence_table.selected_records()))
 
     def _on_record_open(self, record: Dict[str, Any]) -> None:
-        self.preview_panel.show_record(record, image_neighbors=self.evidence_table.evidence_model.all_loaded_records())
+        neighbors = self.evidence_table.evidence_model.all_loaded_records()
+        self.preview_panel.show_record(record, image_neighbors=neighbors)
+        self.open_fullscreen_requested.emit(record, neighbors)
+
+    def _toggle_bookmark(self, record: Dict[str, Any]) -> None:
+        evidence_id = int(record.get("id") or 0)
+        if not evidence_id:
+            return
+        currently = bool(record.get("bookmark_flag"))
+        self.bookmark_repository.bookmark(evidence_id, flag=not currently)
+        updated = self.evidence_repository.find_by_id(evidence_id)
+        if updated:
+            self.preview_panel.show_record(updated, image_neighbors=self.evidence_table.evidence_model.all_loaded_records())
+        self._refresh_tree()
+        self._schedule_filter()
+
+    def _export_single_record(self, record: Dict[str, Any]) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Artifact",
+            record.get("filename") or "artifact",
+        )
+        if not path:
+            return
+        source = resolve_evidence_file_path(record, device_root=self._device_root())
+        if not source.is_file():
+            QMessageBox.warning(self, "Export", "Artifact file is not available on disk.")
+            return
+        Path(path).write_bytes(source.read_bytes())
+        QMessageBox.information(self, "Export", f"Exported to {path}")
+
+    def _open_record_folder(self, record: Dict[str, Any]) -> None:
+        import os
+        import subprocess
+        import sys
+
+        source = resolve_evidence_file_path(record, device_root=self._device_root())
+        folder = source.parent if source.is_file() else None
+        if folder is None or not folder.exists():
+            QMessageBox.warning(self, "Open Folder", "File location is not available.")
+            return
+        if sys.platform.startswith("win"):
+            os.startfile(folder)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.run(["open", str(folder)], check=False)
+        else:
+            subprocess.run(["xdg-open", str(folder)], check=False)
 
     def _update_status_bar(self, *, selected_count: int) -> None:
         self.status_bar.update_stats(

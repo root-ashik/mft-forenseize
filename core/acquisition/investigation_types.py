@@ -54,6 +54,8 @@ INVESTIGATION_TYPES: Dict[str, InvestigationType] = {
             "instagram_media",
             "browser_artifacts",
             "system_artifacts",
+            "full_device_storage",
+            "deleted_file_recovery",
             "file_system_inventory",
         ),
     ),

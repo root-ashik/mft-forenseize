@@ -102,6 +102,9 @@ def test_run_discovery_pass_messaging_is_sequential_with_progress():
     order: List[str] = []
 
     def run_adb(command: Any, timeout: int = 5) -> str:
+        cmd = " ".join(str(part) for part in command)
+        if "| wc -l" in cmd:
+            return "0"
         return "OK"
 
     probe = PathProbeCache(run_adb, timeout=5)

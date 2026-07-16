@@ -17,6 +17,11 @@ def create_messaging_engine(db_path: Optional[str] = None) -> MessagingEngine:
     engine = MessagingEngine(db_path=db_path)
     engine.register_parser(WhatsAppParser())
     engine.register_parser(TelegramParser())
+    engine.messaging_app_repository.register(
+        "telegram_x",
+        "Telegram X",
+        "org.thunderdog.challegram",
+    )
     engine.register_parser(SignalParser())
     engine.register_parser(MessengerParser())
     engine.register_parser(InstagramParser())

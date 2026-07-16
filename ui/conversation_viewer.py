@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 
 from core.messaging.contact_resolver import ContactResolver
 from core.messaging.media_file_resolver import MediaFileResolver
+from core.messaging.telegram_media_index import TelegramMediaIndex
 from core.messaging.whatsapp_media_index import WhatsAppMediaIndex
 from core.messaging.conversation_export import (
     export_conversation_to_excel,
@@ -90,6 +91,8 @@ MESSAGE_TYPE_LABELS = {
 APP_ICONS = {
     "whatsapp": "WA",
     "whatsapp_business": "WAB",
+    "telegram": "TG",
+    "telegram_x": "TGX",
     "stub_chat": "SC",
 }
 
@@ -282,6 +285,13 @@ def is_cleared_conversation(summary: Dict[str, Any]) -> bool:
     total = int(summary.get("total_message_count") or 0)
     real = int(summary.get("message_count") or 0)
     return total == 0 or real == 0
+
+
+def is_archived_conversation(summary: Dict[str, Any], service: Optional["ConversationViewerService"] = None) -> bool:
+    metadata = summary.get("metadata") or {}
+    if not metadata and service is not None:
+        metadata = service.parse_metadata_json(summary.get("metadata_json"))
+    return bool(metadata.get("archived"))
 
 
 def cleared_conversation_label(summary: Dict[str, Any]) -> str:
@@ -544,6 +554,7 @@ class ConversationViewer(QMainWindow):
         )
         self.media_resolver = MediaFileResolver(evidence_root)
         self.whatsapp_media_index = WhatsAppMediaIndex(evidence_root)
+        self.telegram_media_index = TelegramMediaIndex(evidence_root)
         if case_number and device_uid:
             self.media_resolver.load_from_evidence_repository(
                 self.evidence_repository,
@@ -931,7 +942,7 @@ class ConversationViewer(QMainWindow):
         self.conversation_tree.clear()
         section_items: Dict[str, QTreeWidgetItem] = {}
         for section_key, section_label in CONVERSATION_SECTIONS:
-            if section_key in {"community", "archived"}:
+            if section_key == "community":
                 parent = QTreeWidgetItem([f"{section_label} (future)"])
                 parent.setDisabled(True)
             elif section_key == "cleared" and not self.show_cleared_check.isChecked():
@@ -940,16 +951,18 @@ class ConversationViewer(QMainWindow):
                 parent = QTreeWidgetItem([section_label])
             section_items[section_key] = parent
             self.conversation_tree.addTopLevelItem(parent)
-            parent.setExpanded(section_key != "cleared")
+            parent.setExpanded(section_key not in {"cleared", "archived"})
 
         for summary in self._conversation_summaries:
             if is_cleared_conversation(summary):
                 if not self.show_cleared_check.isChecked():
                     continue
                 section_key = "cleared"
+            elif is_archived_conversation(summary, self.service):
+                section_key = "archived"
             else:
                 section_key = summary.get("conversation_type") or "private"
-                if section_key not in section_items or section_key in {"community", "archived", "cleared"}:
+                if section_key not in section_items or section_key in {"community", "cleared"}:
                     section_key = "private"
             item = QTreeWidgetItem([format_conversation_list_label(summary, self.contact_resolver)])
             item.setData(0, Qt.UserRole, summary)
@@ -1267,7 +1280,11 @@ class ConversationViewer(QMainWindow):
 
         hints: List[str] = []
         mime_type = metadata.get("mime_type")
-        media_lookup = self.whatsapp_media_index.lookup(message.get("external_message_id"))
+        app_key = (self._selected_conversation or {}).get("app_key") or ""
+        if app_key.startswith("telegram"):
+            media_lookup = self.telegram_media_index.lookup(message.get("external_message_id"))
+        else:
+            media_lookup = self.whatsapp_media_index.lookup(message.get("external_message_id"))
         if media_lookup:
             media_name, lookup_mime = media_lookup
             hints.append(media_name)

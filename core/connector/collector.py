@@ -12,7 +12,7 @@ from core.connector.constants import CONNECTOR_ARTIFACT_TYPES, CONNECTOR_PACKAGE
 from core.connector.lifecycle import is_connector_installed
 from core.connector.models import ConnectorLifecycleRecord, ConnectorSession
 from core.connector.persistence import load_connector_record, save_connector_record
-from core.connector.session import pair_session
+from core.connector.session import EXPORT_WAIT_TIMEOUT_SECONDS, pair_session, wait_for_connector_export
 from core.evidence.classifier import EvidenceClassifier
 from core.hashing.engine import hash_file_dual
 
@@ -94,6 +94,13 @@ class ConnectorCollector:
         self.log("INFO", f"Connector session {session.session_id} paired")
 
         export_path = session.export_path
+        self.log("INFO", f"Waiting for connector export (max {EXPORT_WAIT_TIMEOUT_SECONDS}s)...")
+        export_ready = wait_for_connector_export(self.run_adb, export_path, timeout_seconds=EXPORT_WAIT_TIMEOUT_SECONDS)
+        if export_ready:
+            self.log("INFO", "Connector export complete marker detected")
+        else:
+            self.log("WARNING", "Connector export marker not detected — pulling any available files")
+
         files: List[str] = []
         if run_shell_path_exists(self.run_adb, export_path, self.discovery_timeout):
             files, _reason = run_shell_find_files(self.run_adb, export_path, self.discovery_timeout)

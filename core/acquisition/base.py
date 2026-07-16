@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from time import perf_counter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 if TYPE_CHECKING:
     from core.android.android_profile import AndroidProfile
@@ -118,6 +118,17 @@ class BaseCollector:
 
     def __init__(self, context: CollectorContext) -> None:
         self.ctx = context
+
+    def _iter_installed_packages(self, packages: Iterator[Any]) -> Iterator[Any]:
+        """Skip messaging packages that are not installed on the connected device."""
+        cache = getattr(getattr(self.ctx, "path_probe", None), "_adb_cache", None)
+        if cache is None:
+            yield from packages
+            return
+        installed = cache.load_installed_packages(timeout=self.ctx.discovery_timeout)
+        for package in packages:
+            if package.package_name in installed:
+                yield package
 
     def collect(self) -> Dict[str, Any]:
         """Perform the acquisition and return a status dict.
@@ -238,6 +249,10 @@ class BaseCollector:
         subcategory: str,
         source: str,
         source_path: Optional[str] = None,
+        *,
+        recovered: bool = False,
+        deleted: bool = False,
+        recovery_source: Optional[str] = None,
     ) -> None:
         if not path.exists():
             return
@@ -258,6 +273,12 @@ class BaseCollector:
             "source_path": source_path or source,
             "collector": self.name,
         }
+        if recovered:
+            entry["recovered_flag"] = 1
+        if deleted:
+            entry["deleted_flag"] = 1
+        if recovery_source:
+            entry["recovery_source"] = recovery_source
         self.ctx.evidence_index.append(entry)
 
         # Acquire -> Hash (above) -> Register -> Commit -> Continue: every
@@ -351,7 +372,18 @@ class BaseCollector:
         self.ctx.diagnostic("INFO", f"REMOTE FILE LIST FILTERED: {root_path} files={len(filtered_files)}")
         return filtered_files
 
-    def _pull_remote_path(self, remote_path: str, local_path: Path, stage_label: Optional[str] = None, source_hint: str = "") -> bool:
+    def _pull_remote_path(
+        self,
+        remote_path: str,
+        local_path: Path,
+        stage_label: Optional[str] = None,
+        source_hint: str = "",
+        *,
+        recovered: bool = False,
+        deleted: bool = False,
+        recovery_source: Optional[str] = None,
+        preserve_category: Optional[str] = None,
+    ) -> bool:
         """Pull every file under ``remote_path`` on a best-effort, per-file basis.
 
         A single file's pull failure is logged and counted (via
@@ -480,13 +512,22 @@ class BaseCollector:
                 pull_elapsed = perf_counter() - pull_start
                 if local_file.exists():
                     category, subcategory = self._categorize_artifact(source_hint or remote_file, local_file)
+                    if preserve_category:
+                        category = preserve_category
                     target_dir = self._ensure_dir(self.ctx.evidence_root / subcategory)
                     target_path = target_dir / local_file.name
                     if target_path.exists():
                         target_path.unlink()
                     target_path.write_bytes(local_file.read_bytes())
                     self._append_evidence_index_entry(
-                        target_path, category, subcategory, source_hint or remote_file, source_path=remote_file
+                        target_path,
+                        category,
+                        subcategory,
+                        source_hint or remote_file,
+                        source_path=remote_file,
+                        recovered=recovered,
+                        deleted=deleted,
+                        recovery_source=recovery_source or source_hint or remote_path,
                     )
                     if self.ctx.report_artifact_diagnostic is not None:
                         try:

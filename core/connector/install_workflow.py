@@ -95,7 +95,7 @@ def run_connector_install_workflow(
     if not is_connector_apk_available():
         return {
             "status": "error",
-            "error": "Connector APK not bundled with MFT-Pro",
+            "error": "Connector APK not found. Build connector-app or browse to select mft-pro-connector.apk.",
             "apk_available": False,
             "timings": timings,
         }

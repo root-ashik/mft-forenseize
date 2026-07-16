@@ -25,6 +25,14 @@ def parse_shell_find_root(command: Union[str, List[str]]) -> Optional[str]:
     return None
 
 
+def is_shell_count_command(command: Union[str, List[str]]) -> bool:
+    args = _command_args(command)
+    if not args or args[0] != "shell":
+        return False
+    text = args[1] if len(args) == 2 else " ".join(args[1:])
+    return "| wc -l" in text
+
+
 def parse_shell_exists_path(command: Union[str, List[str]]) -> Optional[str]:
     args = _command_args(command)
     if not args or args[0] != "shell":

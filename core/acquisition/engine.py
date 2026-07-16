@@ -278,6 +278,8 @@ class AcquisitionEngine:
                 source_path=entry.get("source_path") or entry.get("source"),
                 collector_name=entry.get("collector"),
                 acquisition_status="acquired",
+                deleted_flag=bool(entry.get("deleted_flag")) or entry.get("collector") == "deleted_file_recovery",
+                recovered_flag=bool(entry.get("recovered_flag")) or entry.get("collector") == "deleted_file_recovery",
             )
             self._evidence_batch.append(fields)
             if len(self._evidence_batch) >= self._evidence_batch_size:

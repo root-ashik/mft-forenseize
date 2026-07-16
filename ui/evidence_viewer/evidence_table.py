@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QSize, Signal, QTimer
@@ -15,6 +16,7 @@ from ui.evidence_viewer.query_builder import (
     format_status_text,
     infer_parser_ready,
     resolve_application_label,
+    resolve_evidence_file_path,
     short_hash,
 )
 from ui.evidence_viewer.thumbnail_cache import ThumbnailCache
@@ -26,10 +28,11 @@ logger = get_logger(__name__)
 class EvidenceTableModel(QAbstractTableModel):
     """Virtual model — row count equals filtered IDs; rows fetched in chunks."""
 
-    def __init__(self, repository: Any, thumbnail_cache: ThumbnailCache, parent=None) -> None:
+    def __init__(self, repository: Any, thumbnail_cache: ThumbnailCache, parent=None, *, device_root: Optional[Path] = None) -> None:
         super().__init__(parent)
         self.repository = repository
         self.thumbnail_cache = thumbnail_cache
+        self._device_root = device_root
         self._ids: List[int] = []
         self._rows: Dict[int, Dict[str, Any]] = {}
         self._loading_chunks: set[int] = set()
@@ -101,7 +104,7 @@ class EvidenceTableModel(QAbstractTableModel):
             self._rows.update(rows)
             self.dataChanged.emit(top_left, bottom_right)
             for record in rows.values():
-                path = record.get("destination_path") or record.get("path") or ""
+                path = str(resolve_evidence_file_path(record, device_root=self._device_root))
                 self.thumbnail_cache.request(int(record["id"]), path, record.get("sha256", ""))
         except Exception as exc:
             logger.exception("Evidence chunk load failed for chunk %s: %s", chunk_start, exc)
@@ -177,9 +180,9 @@ class EvidenceTableView(QTableView):
     selection_changed = Signal(dict)
     open_requested = Signal(dict)
 
-    def __init__(self, repository: Any, thumbnail_cache: ThumbnailCache, parent=None) -> None:
+    def __init__(self, repository: Any, thumbnail_cache: ThumbnailCache, parent=None, *, device_root: Optional[Path] = None) -> None:
         super().__init__(parent)
-        self._model = EvidenceTableModel(repository, thumbnail_cache, self)
+        self._model = EvidenceTableModel(repository, thumbnail_cache, self, device_root=device_root)
         self.setModel(self._model)
         self.setSelectionBehavior(QTableView.SelectRows)
         self.setSelectionMode(QTableView.ExtendedSelection)
@@ -203,6 +206,9 @@ class EvidenceTableView(QTableView):
     @property
     def evidence_model(self) -> EvidenceTableModel:
         return self._model
+
+    def set_device_root(self, device_root: Optional[Path]) -> None:
+        self._model._device_root = device_root
 
     def set_evidence_ids(self, evidence_ids: List[int]) -> None:
         self._model.set_evidence_ids(evidence_ids)

@@ -22,6 +22,7 @@ CONNECTOR_ARTIFACT_TYPES = (
     "sms",
     "call_logs",
     "mediastore_metadata",
+    "deleted_media_metadata",
     "notification_history",
     "usage_statistics",
     "device_information",

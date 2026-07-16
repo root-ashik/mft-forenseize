@@ -16,7 +16,7 @@ class MessengerCollector(BaseCollector):
 
     def get_remote_roots(self) -> List[str]:
         roots: List[str] = []
-        for package in iter_active_packages():
+        for package in self._iter_installed_packages(iter_active_packages()):
             for target in artifact_targets(self.ctx.storage_root, package):
                 roots.extend(target.remote_paths)
         return roots
@@ -25,7 +25,7 @@ class MessengerCollector(BaseCollector):
         discovery: Dict[str, Any] = {"packages": {}, "artifacts": {}, "warnings": []}
         any_success = False
         inaccessible: List[str] = []
-        for package in iter_active_packages():
+        for package in self._iter_installed_packages(iter_active_packages()):
             package_result: Dict[str, Any] = {"package_name": package.package_name, "artifacts": {}}
             for target in artifact_targets(self.ctx.storage_root, package):
                 artifact_result = self._collect_artifact_target(target, package.package_name)

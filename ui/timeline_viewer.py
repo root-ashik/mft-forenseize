@@ -231,6 +231,11 @@ class TimelineViewer(QMainWindow):
         self._build_ui()
         self.refresh()
 
+    def detach_workspace_widget(self) -> QWidget:
+        """Return the central widget for embedding in the main workspace."""
+        central = self.takeCentralWidget()
+        return central or QWidget()
+
     # -- UI construction ---------------------------------------------------
 
     def _build_ui(self) -> None:

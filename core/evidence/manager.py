@@ -86,6 +86,8 @@ class EvidenceManager:
         artifact_type: Optional[str] = None,
         mime_type: Optional[str] = None,
         integrity_status: Optional[str] = None,
+        deleted_flag: Optional[bool] = None,
+        recovered_flag: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Insert or update an evidence row for ``file_path`` and return it.
 
@@ -140,6 +142,8 @@ class EvidenceManager:
             "collector_name": collector_name,
             "acquisition_status": acquisition_status,
             "integrity_status": integrity_status,
+            "deleted_flag": 1 if deleted_flag else 0,
+            "recovered_flag": 1 if recovered_flag else 0,
         }
 
         existing = self.repository.find_by_case_and_path(case_number, device_uid, str(path))
@@ -160,6 +164,8 @@ class EvidenceManager:
         source_path: Optional[str] = None,
         collector_name: Optional[str] = None,
         acquisition_status: Optional[str] = "acquired",
+        deleted_flag: Optional[bool] = None,
+        recovered_flag: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Build an evidence row dict without persisting (Phase 7.6 batch registration)."""
         path = Path(file_path)
@@ -195,6 +201,8 @@ class EvidenceManager:
             "source_path": source_path,
             "collector_name": collector_name,
             "acquisition_status": acquisition_status,
+            "deleted_flag": 1 if deleted_flag else 0,
+            "recovered_flag": 1 if recovered_flag else 0,
         }
 
     def register_files_batch(self, rows: List[Dict[str, Any]]) -> int:

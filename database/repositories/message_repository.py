@@ -139,6 +139,55 @@ class MessageRepository:
         finally:
             conn.close()
 
+    def external_id_map(self, conversation_id: int) -> Dict[str, int]:
+        """Return ``external_message_id -> message_id`` for one conversation."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT external_message_id, message_id FROM messages WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchall()
+            return {str(row[0]): int(row[1]) for row in rows if row[0]}
+        finally:
+            conn.close()
+
+    def insert_many(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Insert many messages in one transaction (much faster than repeated insert())."""
+        if not rows:
+            return []
+
+        created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        inserted: List[Dict[str, Any]] = []
+        conn = self._connect()
+        try:
+            for fields in rows:
+                required = ("case_number", "device_uid", "conversation_id", "app_key", "timestamp_utc")
+                if any(not fields.get(key) for key in required):
+                    raise ValueError(f"insert_many() requires {required}")
+                payload = dict(fields)
+                for flag in ("forwarded_flag", "edited_flag", "deleted_flag", "recovered_flag"):
+                    if flag in payload:
+                        payload[flag] = self._as_bool_int(payload[flag])
+                payload.setdefault("created_at", created_at)
+                columns = [column for column in WRITABLE_MESSAGE_COLUMNS if column in payload] + ["created_at"]
+                values = [payload[column] for column in columns]
+                placeholders = ", ".join("?" for _ in columns)
+                column_list = ", ".join(columns)
+                cursor = conn.execute(
+                    f"INSERT INTO messages ({column_list}) VALUES ({placeholders})",
+                    values,
+                )
+                inserted.append(
+                    {
+                        "message_id": int(cursor.lastrowid),
+                        "external_message_id": payload.get("external_message_id"),
+                    }
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return inserted
+
     def list_by_conversation(
         self, conversation_id: int, limit: Optional[int] = None, offset: Optional[int] = None
     ) -> List[Dict[str, Any]]:

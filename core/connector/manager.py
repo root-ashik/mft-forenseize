@@ -99,6 +99,7 @@ class ConnectorLifecycleManager:
         collect_result = collector.collect(session)
         verification = verify_connector_export(collect_result)
         merge_result = merge_connector_evidence(collect_result, self.evidence_index)
+        supplemental = self._supplemental_deleted_recovery()
         self.log(
             "INFO",
             f"Connector export verification: {verification.get('status')} "
@@ -109,7 +110,61 @@ class ConnectorLifecycleManager:
             "collection": collect_result,
             "merge": merge_result,
             "verification": verification,
+            "supplemental_deleted_recovery": supplemental,
         }
+
+    def _supplemental_deleted_recovery(self) -> Dict[str, Any]:
+        """Pull deleted/trashed paths referenced in connector MediaStore exports."""
+        from core.hashing.engine import hash_file_dual
+        from core.recovery.connector_recovery import supplemental_connector_recovery
+
+        def _append_entry(
+            path: Path,
+            category: str,
+            subcategory: str,
+            source: str,
+            *,
+            source_path: Optional[str] = None,
+            recovered: bool = False,
+            deleted: bool = False,
+            recovery_source: Optional[str] = None,
+        ) -> None:
+            if not path.exists():
+                return
+            sha256, md5, _size = hash_file_dual(path)
+            relative = path.relative_to(self.device_root).as_posix()
+            entry = {
+                "category": category,
+                "subcategory": subcategory,
+                "path": relative,
+                "size": path.stat().st_size,
+                "hash": sha256,
+                "sha256": sha256,
+                "md5": md5,
+                "source": source,
+                "source_path": source_path or source,
+                "collector": "deleted_file_recovery",
+                "recovered_flag": 1 if recovered else 0,
+                "deleted_flag": 1 if deleted else 0,
+                "recovery_source": recovery_source,
+            }
+            self.evidence_index.append(entry)
+            if self.register_evidence:
+                try:
+                    self.register_evidence(entry)
+                except Exception:
+                    pass
+
+        return supplemental_connector_recovery(
+            evidence_root=self.evidence_root,
+            device_root=self.device_root,
+            run_adb=self.run_adb,
+            pull_timeout=120,
+            evidence_index=self.evidence_index,
+            append_entry=_append_entry,
+            diagnostic=lambda level, msg: self.log(level, msg),
+            log=self.log,
+        )
 
     def finalize_workflow(self, engine_result: Dict[str, Any], acquisition_status: str) -> None:
         if acquisition_status == "success":

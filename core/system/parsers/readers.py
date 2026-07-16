@@ -52,6 +52,7 @@ def parse_dumpsys_packages(text: str) -> Tuple[List[Dict[str, Any]], List[Dict[s
             _flush()
             current = {
                 "package_name": header_match.group(1),
+                "app_label": None,
                 "version_name": None,
                 "install_time": None,
                 "update_time": None,
@@ -62,6 +63,21 @@ def parse_dumpsys_packages(text: str) -> Tuple[List[Dict[str, Any]], List[Dict[s
             continue
 
         stripped = line.strip()
+        if current.get("app_label") is None:
+            for pattern in (
+                re.compile(r"application-label(?:-loc)?='([^']+)'"),
+                re.compile(r'application-label(?:-loc)?="([^"]+)"'),
+                re.compile(r"application-label(?:-loc)?=([^\s,]+)"),
+                re.compile(r"nonLocalizedLabel=([^\s,]+)"),
+                re.compile(r"\blabel=([^\s,]+)"),
+            ):
+                label_match = pattern.search(line)
+                if label_match:
+                    label = label_match.group(1).strip()
+                    if label and not label.startswith("0x"):
+                        current["app_label"] = label
+                        break
+
         if stripped.startswith(("requested permissions:", "runtime permissions:", "install permissions:", "User 0:")):
             in_permission_block = stripped.startswith(("requested permissions:", "runtime permissions:", "install permissions:"))
             continue

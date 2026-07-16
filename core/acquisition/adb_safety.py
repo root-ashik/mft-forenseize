@@ -98,6 +98,17 @@ class ADBCommandLogger:
 adb_command_logger = ADBCommandLogger()
 
 
+def _is_path_probe_command(command_text: str) -> bool:
+    return "&& echo OK" in command_text and ("[ -e " in command_text or "[ -d " in command_text)
+
+
+def _is_expected_path_probe_failure(command_text: str, exit_code: Any) -> bool:
+    """Missing paths during discovery are normal — not acquisition errors."""
+    if exit_code not in (1, "1"):
+        return False
+    return "&& echo OK" in command_text and ("[ -e " in command_text or "[ -d " in command_text)
+
+
 def run_adb_with_safety(
     adb_manager: Any,
     command: Union[str, List[Any]],
@@ -115,7 +126,8 @@ def run_adb_with_safety(
     thread_name = threading.current_thread().name
 
     _diag = diagnostic or (lambda *args, **kwargs: "")
-    _diag("ADB START", f"timeout={effective_timeout}s thread={thread_name}: {command_text}")
+    if not _is_path_probe_command(command_text):
+        _diag("ADB START", f"timeout={effective_timeout}s thread={thread_name}: {command_text}")
     if trace_adb:
         collector_trace.record_adb_start(command_text)
 
@@ -167,7 +179,10 @@ def run_adb_with_safety(
         adb_command_logger.record(**entry_kwargs)
         if trace_adb:
             collector_trace.record_adb_end(command_text, duration_seconds=duration, exit_code=exit_code)
-        _diag("ADB ERROR", f"after {duration:.2f}s exit={exit_code}: {command_text} :: {stderr}")
+        if _is_expected_path_probe_failure(command_text, exit_code):
+            _diag("ADB END", f"after {duration:.2f}s path unavailable: {command_text}")
+        else:
+            _diag("ADB ERROR", f"after {duration:.2f}s exit={exit_code}: {command_text} :: {stderr}")
         raise
     except Exception as exc:
         exit_code = "error"

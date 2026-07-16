@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.evidence.classifier import EvidenceClassifier
+from ui.evidence_viewer.artifact_categories import apply_artifact_scope_to_query_kwargs
 from ui.evidence_viewer.constants import (
     ACQUISITION_SOURCE_OPTIONS,
     APPLICATION_PREFIXES,
@@ -23,6 +25,70 @@ def classify_evidence_category(path: str, file_type: str) -> str:
 
 def detect_file_kind(file_name_or_path) -> str:
     return EvidenceClassifier.detect_file_kind(file_name_or_path)
+
+
+def resolve_evidence_file_path(
+    record: Dict[str, Any],
+    *,
+    device_root: Optional[Path] = None,
+) -> Path:
+    """Resolve an on-disk evidence file from repository row fields."""
+    candidates: List[Path] = []
+    for key in ("destination_path", "path"):
+        raw = str(record.get(key) or "").strip()
+        if not raw:
+            continue
+        path = Path(raw)
+        candidates.append(path)
+        if device_root is not None:
+            if not path.is_absolute():
+                candidates.append(device_root / raw)
+                candidates.append(device_root / "evidence" / raw.lstrip("/\\"))
+            else:
+                try:
+                    rel = path.relative_to(device_root)
+                    candidates.append(device_root / rel)
+                except ValueError:
+                    pass
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        if candidate.is_file():
+            return candidate
+    return candidates[0] if candidates else Path()
+
+
+def preview_kind_for_record(record: Dict[str, Any], path: Path) -> str:
+    """Best-effort preview renderer key: image, video, audio, database, text, document."""
+    mime_type = str(record.get("mime_type") or "").lower()
+    if mime_type.startswith("image/"):
+        return "image"
+    if mime_type.startswith("video/"):
+        return "video"
+    if mime_type.startswith("audio/"):
+        return "audio"
+
+    kind = str(detect_file_kind(path)).lower()
+    if kind in {"image", "video", "audio", "database", "text"}:
+        return kind
+    if path.is_file():
+        try:
+            header = path.read_bytes()[:16]
+        except OSError:
+            return kind or "document"
+        if header.startswith(b"\xff\xd8\xff") or header.startswith(b"\x89PNG") or header.startswith(b"GIF8"):
+            return "image"
+        if len(header) >= 8 and header[4:8] == b"ftyp":
+            return "video"
+        if header.startswith(b"OggS") or header.startswith(b"ID3") or header.startswith(b"RIFF"):
+            return "audio"
+    if kind == "document" and path.suffix.lower() in {".txt", ".log", ".json", ".xml", ".csv", ".html", ".htm"}:
+        return "text"
+    return kind or "document"
 
 
 def format_json_text(text: str) -> str:
@@ -199,6 +265,8 @@ def build_evidence_query_kwargs(
             kwargs["category_in"] = scope["category_in"]
     elif scope.get("scope") == "bookmarked":
         kwargs["bookmark_flag"] = True
+    elif scope.get("scope") == "artifact_category":
+        kwargs = apply_artifact_scope_to_query_kwargs(scope, kwargs)
 
     _apply_category_filter(kwargs, category_filter)
 

@@ -9,6 +9,7 @@ separate messaging-specific timeline.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Type
 
 from core.messaging.app_registry import MessagingAppRegistry
@@ -87,26 +88,48 @@ class MessagingEngine:
     ) -> Dict[str, Any]:
         """Discover (if needed), parse, store, and optionally publish timeline events for one app."""
         parser = self._require_parser(app_key)
+        progress = context.progress_callback
+        parser_label = getattr(parser, "display_name", app_key)
+
+        def _emit(percent: int, status: str, detail: str = "") -> None:
+            if progress is not None:
+                progress(max(0, min(100, int(percent))), status, detail)
+
+        _emit(64, f"Parsing {parser_label}", "Discovering chat databases…")
         sources = [source] if source is not None else parser.discover(context)
         if not sources:
             return {"app_key": app_key, "sources_processed": 0, "new_messages": 0, "timeline_events": 0}
+
+        _emit(66, f"Parsing {parser_label}", f"Found {len(sources)} database source(s)")
 
         total_new_messages = 0
         total_timeline_events = 0
         stored_results: List[StoredMessagingResult] = []
         all_warnings: List[str] = []
 
-        for candidate in sources:
+        for index, candidate in enumerate(sources):
             if not parser.validate(context, candidate):
                 continue
+            source_label = Path(candidate.path).name
+            _emit(
+                68 + int(18 * index / max(1, len(sources))),
+                f"Parsing {parser_label}",
+                f"Reading {source_label} ({index + 1}/{len(sources)})",
+            )
             parsed_data = parser.parse(context, candidate)
             all_warnings.extend(parsed_data.warnings)
-            stored = self.store_parsed_data(parsed_data)
+            _emit(
+                86,
+                f"Saving {parser_label} chats",
+                f"Storing conversations from {source_label}",
+            )
+            stored = self.store_parsed_data(parsed_data, lightweight=context.lightweight_storage)
             stored_results.append(stored)
             total_new_messages += stored.new_messages
             if publish_timeline:
                 total_timeline_events += self.publish_timeline_events(stored, context, parsed_data)
 
+        _emit(94, f"Finalizing {parser_label}", f"Indexed {total_new_messages:,} new message(s)")
         return {
             "app_key": app_key,
             "sources_processed": len(stored_results),
@@ -118,9 +141,14 @@ class MessagingEngine:
 
     # -- storage -----------------------------------------------------------
 
-    def store_parsed_data(self, parsed_data: ParsedMessagingData) -> StoredMessagingResult:
+    def store_parsed_data(
+        self,
+        parsed_data: ParsedMessagingData,
+        *,
+        lightweight: bool = False,
+    ) -> StoredMessagingResult:
         """Persist parser output via :class:`~core.messaging.conversation_builder.ConversationBuilder`."""
-        return self.conversation_builder.store(parsed_data)
+        return self.conversation_builder.store(parsed_data, lightweight=lightweight)
 
     # -- timeline integration ----------------------------------------------
 

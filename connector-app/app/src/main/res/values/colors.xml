@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="connector_green">#3DDC84</color>
+    <color name="connector_dark">#1B1F23</color>
+    <color name="connector_white">#FFFFFF</color>
+</resources>

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from PySide6.QtWidgets import QMessageBox, QWidget
 
@@ -148,6 +148,62 @@ def validate_evidence_viewer_context(
     return result
 
 
+def attach_evidence_viewer(
+    parent: QWidget,
+    host_layout: Any,
+    *,
+    case_number: str,
+    device_uid: Optional[str],
+    db_path: Optional[str] = None,
+    focus_evidence_id: Optional[int] = None,
+    focus_category: Optional[str] = None,
+    focus_source: Optional[str] = None,
+    existing_viewer: Optional[EvidenceViewer] = None,
+) -> tuple[Optional[EvidenceViewer], bool]:
+    """Create or refresh an Evidence Viewer embedded in a workspace host layout."""
+    validation = validate_evidence_viewer_context(case_number, device_uid, db_path=db_path)
+    if not validation.ok:
+        detail = "\n".join(validation.errors)
+        QMessageBox.critical(
+            parent,
+            "Evidence Explorer Unavailable",
+            "The evidence section could not be opened.\n\n" + detail,
+        )
+        return existing_viewer, False
+
+    resolved_device_uid = validation.resolved_device_uid
+    try:
+        if existing_viewer is not None:
+            existing_viewer.case_number = case_number
+            existing_viewer.device_uid = resolved_device_uid
+            existing_viewer.reload_evidence()
+            viewer = existing_viewer
+        else:
+            viewer = EvidenceViewer(
+                case_number=case_number,
+                device_uid=resolved_device_uid,
+                db_path=str(validation.db_path) if validation.db_path else db_path,
+                focus_evidence_id=focus_evidence_id,
+                embedded=True,
+            )
+            central, status = viewer.detach_workspace_widget()
+            host_layout.addWidget(central, stretch=1)
+            host_layout.addWidget(status)
+            viewer.hide()
+
+        if focus_category:
+            viewer.focus_investigation(focus_category, focus_source)
+        viewer.set_workspace_mode(hide_category_nav=bool(focus_category), hide_stats=True)
+        return viewer, True
+    except Exception as exc:
+        QMessageBox.critical(
+            parent,
+            "Evidence Explorer Error",
+            f"The evidence section failed to initialize.\n\n{type(exc).__name__}: {exc}",
+        )
+        return existing_viewer, False
+
+
 def open_evidence_viewer_safe(
     parent: QWidget,
     *,
@@ -155,9 +211,26 @@ def open_evidence_viewer_safe(
     device_uid: Optional[str],
     db_path: Optional[str] = None,
     focus_evidence_id: Optional[int] = None,
+    focus_category: Optional[str] = None,
+    focus_source: Optional[str] = None,
     existing_viewer: Optional[EvidenceViewer] = None,
+    embedded: bool = False,
+    host_layout: Any = None,
 ) -> tuple[Optional[EvidenceViewer], bool]:
-    """Validate, open or refresh the Evidence Viewer, and never terminate the application."""
+    """Validate and open or refresh the Evidence Viewer."""
+    if embedded and host_layout is not None:
+        return attach_evidence_viewer(
+            parent,
+            host_layout,
+            case_number=case_number,
+            device_uid=device_uid,
+            db_path=db_path,
+            focus_evidence_id=focus_evidence_id,
+            focus_category=focus_category,
+            focus_source=focus_source,
+            existing_viewer=existing_viewer,
+        )
+
     log_lifecycle(OPENING_EVIDENCE_VIEWER, f"case={case_number} device={device_uid or 'all'}")
 
     validation = validate_evidence_viewer_context(case_number, device_uid, db_path=db_path)
@@ -177,9 +250,6 @@ def open_evidence_viewer_safe(
             existing_viewer.case_number = case_number
             existing_viewer.device_uid = resolved_device_uid
             existing_viewer.reload_evidence()
-            existing_viewer.show()
-            existing_viewer.raise_()
-            existing_viewer.activateWindow()
             viewer = existing_viewer
         else:
             viewer = EvidenceViewer(
@@ -188,9 +258,11 @@ def open_evidence_viewer_safe(
                 db_path=str(validation.db_path) if validation.db_path else db_path,
                 focus_evidence_id=focus_evidence_id,
             )
-            viewer.show()
-            viewer.raise_()
-            viewer.activateWindow()
+        if focus_category:
+            viewer.focus_investigation(focus_category, focus_source)
+        viewer.show()
+        viewer.raise_()
+        viewer.activateWindow()
 
         if validation.warnings:
             logger.warning("Evidence Viewer opened with warnings: %s", "; ".join(validation.warnings))

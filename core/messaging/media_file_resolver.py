@@ -30,11 +30,37 @@ _WHATSAPP_MEDIA_DIRS = (
     "WhatsApp Stickers",
 )
 
+_TELEGRAM_MEDIA_DIRS = (
+    "telegram_images",
+    "telegram_videos",
+    "telegram_audio",
+    "telegram_documents",
+    "telegram_media",
+    "Telegram Images",
+    "Telegram Video",
+    "Telegram Documents",
+    "Telegram Audio",
+    "Telegram Voice Messages",
+    "Telegram Animated Gifs",
+    "Telegram Stickers",
+    "Telegram Profile Photos",
+)
+
+_MEDIA_DIRS = _WHATSAPP_MEDIA_DIRS + _TELEGRAM_MEDIA_DIRS
+
 _WHATSAPP_EVIDENCE_CATEGORIES = (
     "WhatsApp Images",
     "WhatsApp Videos",
     "WhatsApp Audio",
     "WhatsApp Documents",
+)
+
+_TELEGRAM_EVIDENCE_CATEGORIES = (
+    "Telegram Images",
+    "Telegram Videos",
+    "Telegram Audio",
+    "Telegram Documents",
+    "Telegram Databases",
 )
 
 
@@ -52,11 +78,11 @@ class MediaFileResolver:
         if self._loaded or not self.evidence_root or not self.evidence_root.exists():
             self._loaded = True
             return
-        for folder in _WHATSAPP_MEDIA_DIRS:
+        for folder in _MEDIA_DIRS:
             root = self.evidence_root / folder
             if root.is_dir():
                 self._index_folder(root)
-        for folder in _WHATSAPP_MEDIA_DIRS:
+        for folder in _MEDIA_DIRS:
             for root in self.evidence_root.rglob(folder):
                 if root.is_dir():
                     self._index_folder(root)
@@ -71,7 +97,7 @@ class MediaFileResolver:
         """Index already-registered evidence rows for filename-based lookup."""
         if self._evidence_loaded:
             return
-        for category in _WHATSAPP_EVIDENCE_CATEGORIES:
+        for category in _WHATSAPP_EVIDENCE_CATEGORIES + _TELEGRAM_EVIDENCE_CATEGORIES:
             rows = evidence_repository.filter(
                 case_number=case_number,
                 device_uid=device_uid,
@@ -84,6 +110,14 @@ class MediaFileResolver:
             case_number=case_number,
             device_uid=device_uid,
             category_prefix="WhatsApp",
+            limit=10000,
+        )
+        for row in rows:
+            self._index_evidence_row(row)
+        rows = evidence_repository.filter(
+            case_number=case_number,
+            device_uid=device_uid,
+            category_prefix="Telegram",
             limit=10000,
         )
         for row in rows:
@@ -149,13 +183,10 @@ class MediaFileResolver:
             direct = self.evidence_root / text
             if direct.is_file():
                 return direct
-            for sub in _WHATSAPP_MEDIA_DIRS:
+            for sub in _MEDIA_DIRS:
                 candidate = self.evidence_root / sub / basename
                 if candidate.is_file():
                     return candidate
-            for path in self.evidence_root.rglob(basename):
-                if path.is_file():
-                    return path
         return None
 
     def resolve_evidence(self, hint: Optional[str]) -> Optional[Dict[str, Any]]:

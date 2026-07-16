@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -31,21 +33,29 @@ from core.extraction_manager import ExtractionManager
 from core.ui.acquisition_telemetry_queue import AcquisitionTelemetryQueue
 from ui.acquisition_telemetry_controller import AcquisitionTelemetryController
 from ui.qt_helpers import connect_queued
-from database.case_manager import create_device_record, get_device_record
+from database.case_manager import create_device_record, get_device_record, list_cases, load_case
 from ui.acquisition_wizard import AcquisitionWizard
 from ui.acquisition_completion_dialog import AcquisitionCompletionDialog, CompletionAction
 from ui.acquisition_completion_pipeline import run_acquisition_completion_pipeline
 from ui.acquisition_lifecycle import ACQUISITION_START, log_lifecycle
-from ui.evidence_viewer_launcher import open_evidence_viewer_safe
+from ui.evidence_viewer_launcher import attach_evidence_viewer
 from ui.device_resolver import resolve_device_uid
 from ui.case_dialog import CaseDialog
-from ui.device_panel import DevicePanel
 from ui.conversation_viewer import ConversationViewer
-from ui.reports_view import ReportsView
 from ui.settings import SettingsView
 from ui.timeline_viewer import TimelineViewer
-from ui.validation_viewer import ValidationViewer
-from ui.acquisition_diagnostics_viewer import AcquisitionDiagnosticsViewer
+from ui.contacts_viewer import ContactsViewer
+from ui.forensic_sidebar import ForensicSidebar
+from ui.fullscreen_media_overlay import FullscreenMediaOverlay
+from ui.pages.applications_hub import ApplicationsHubPage
+from ui.pages.acquisition_hub import AcquisitionHubPage
+from ui.pages.cases_hub import CasesHubPage
+from ui.pages.contacts_hub import ContactsHubPage
+from ui.pages.device_hub import DeviceHubPage
+from ui.pages.evidence_hub import EvidenceHubPage
+from ui.pages.messages_hub import MessagesHubPage
+from ui.workspace_nav import WorkspaceNavigator
+from ui.workspace_loading import WorkspaceLoadController, WorkspaceLoadingOverlay
 from core.debug.resume_info import build_resume_information
 from core.debug.connector_resume import build_connector_crash_information
 from ui.connector_prompts import prompt_connector_crash_recovery
@@ -174,7 +184,7 @@ class DashboardWindow(QMainWindow):
         self.evidence_size_value = QLabel("0 B")
         self.hash_count_value = QLabel("0")
         self.category_count_value = QLabel("0")
-        self.nav_buttons = []
+        self.sidebar: Optional[ForensicSidebar] = None
         self.refresh_timer = QTimer(self)
         self.refresh_timer.setInterval(5000)
         self.refresh_timer.timeout.connect(self.refresh_device_status)
@@ -184,8 +194,11 @@ class DashboardWindow(QMainWindow):
         self._telemetry_controller: Optional[AcquisitionTelemetryController] = None
         self._pending_device_root = None
         self.evidence_viewer = None
+        self._evidence_explorer_host: Optional[QWidget] = None
         self.timeline_viewer = None
+        self._timeline_host_layout: Optional[QVBoxLayout] = None
         self._active_wizard = None
+        self._embedded_contacts_viewer: Optional[ContactsViewer] = None
         self._build_ui()
         self.refresh_timer.start()
         self.check_device()
@@ -253,72 +266,538 @@ class DashboardWindow(QMainWindow):
         main_layout.setContentsMargins(18, 18, 18, 18)
         main_layout.setSpacing(18)
 
-        main_layout.addWidget(self._create_sidebar())
+        self.sidebar = self._create_sidebar()
+        main_layout.addWidget(self.sidebar)
 
-        self.workspace = QStackedWidget(self)
+        workspace_shell = QWidget(self)
+        workspace_layout = QVBoxLayout(workspace_shell)
+        workspace_layout.setContentsMargins(0, 0, 0, 0)
+        workspace_layout.setSpacing(0)
+
+        self.navigator = WorkspaceNavigator(workspace_shell)
+        workspace_layout.addWidget(self.navigator, stretch=1)
+
+        self.fullscreen_overlay = FullscreenMediaOverlay(workspace_shell)
+        self.fullscreen_overlay.setParent(workspace_shell)
+
+        self.loading_overlay = WorkspaceLoadingOverlay(workspace_shell)
+        self.loading_overlay.setParent(workspace_shell)
+        self.load_controller = WorkspaceLoadController(self.loading_overlay)
+
         self.dashboard_page = self._create_dashboard_page()
-        self.device_page = self._create_device_page()
-        self.reports_page = ReportsView(self.case_data, self)
-        self.settings_page = SettingsView(self)
-        self.workspace.addWidget(self.dashboard_page)
-        self.workspace.addWidget(self.device_page)
-        self.workspace.addWidget(self.reports_page)
-        self.workspace.addWidget(self.settings_page)
-        main_layout.addWidget(self.workspace, stretch=1)
+        self.device_hub = DeviceHubPage(workspace_shell)
+        self.acquisition_hub = AcquisitionHubPage(workspace_shell)
+        self.evidence_hub = EvidenceHubPage(workspace_shell)
+        self.evidence_explorer_host = QWidget(workspace_shell)
+        self._evidence_explorer_layout = QVBoxLayout(self.evidence_explorer_host)
+        self._evidence_explorer_layout.setContentsMargins(0, 0, 0, 0)
+        self.timeline_host = QWidget(workspace_shell)
+        self._timeline_host_layout = QVBoxLayout(self.timeline_host)
+        self._timeline_host_layout.setContentsMargins(0, 0, 0, 0)
+        self.applications_hub = ApplicationsHubPage(workspace_shell)
+        self.messages_hub = MessagesHubPage(workspace_shell)
+        self.contacts_hub = ContactsHubPage(workspace_shell)
+        self.cases_hub = CasesHubPage(workspace_shell)
+        self.settings_page = SettingsView(workspace_shell)
 
-    def _create_sidebar(self):
-        sidebar = QFrame(self)
-        sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(260)
-        sidebar_layout = QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(18, 22, 18, 18)
-        sidebar_layout.setSpacing(10)
+        for page_id, widget in (
+            ("dashboard", self.dashboard_page),
+            ("device", self.device_hub),
+            ("acquisition", self.acquisition_hub),
+            ("evidence_hub", self.evidence_hub),
+            ("evidence_category", self.evidence_explorer_host),
+            ("timeline", self.timeline_host),
+            ("applications", self.applications_hub),
+            ("messages", self.messages_hub),
+            ("contacts", self.contacts_hub),
+            ("cases", self.cases_hub),
+            ("settings", self.settings_page),
+        ):
+            self.navigator.register_page(page_id, widget)
 
-        title = QLabel("MFT-Pro")
-        title.setObjectName("app-title")
-        subtitle = QLabel("Forensic Suite")
-        subtitle.setObjectName("subtitle")
-        sidebar_layout.addWidget(title)
-        sidebar_layout.addWidget(subtitle)
-        sidebar_layout.addSpacing(16)
+        self.evidence_hub.category_selected.connect(self._on_evidence_hub_category)
+        self.acquisition_hub.logical_requested.connect(self.acquire_device)
+        self.acquisition_hub.filesystem_requested.connect(self.acquire_device)
+        self.acquisition_hub.physical_requested.connect(
+            lambda: QMessageBox.information(
+                self,
+                "Physical Extraction",
+                "Physical extraction is not supported in this release.",
+            )
+        )
+        self.messages_hub.app_open_requested.connect(self._open_messaging_app)
+        self.cases_hub.new_case_requested.connect(self.open_case_dialog)
+        self.cases_hub.open_case_requested.connect(self._open_recent_cases_dialog)
+        self.cases_hub.close_case_requested.connect(self._close_current_case)
+        self.navigator.navigated.connect(self._on_workspace_navigated)
 
-        nav_items = [
-            ("▦", "Dashboard", lambda: self._switch_page(0)),
-            ("ℹ", "Device Information", lambda: self._switch_page(1)),
-            ("⇩", "Extraction", lambda: self._switch_page(0)),
-            ("◫", "Evidence Viewer", self.open_evidence_viewer),
-            ("◷", "Timeline", self.open_timeline_viewer),
-            ("💬", "Conversations", self.open_conversation_viewer),
-            ("✓", "Validation Lab", self.open_validation_viewer),
-            ("⎈", "Diagnostics", self.open_diagnostics_viewer),
-            ("▤", "Reports", lambda: self._switch_page(2)),
-            ("⚙", "Settings", lambda: self._switch_page(3)),
-            ("+", "New Case", self.open_case_dialog),
-        ]
+        self.navigator.replace_root("dashboard", "Dashboard")
+        main_layout.addWidget(workspace_shell, stretch=1)
+        self._wire_workspace_providers()
+        if self.current_case:
+            QTimer.singleShot(300, self._refresh_evidence_counts_async)
 
-        for index, (icon, text, callback) in enumerate(nav_items):
-            button = QPushButton(f"{icon}  {text}")
-            button.setObjectName("nav-btn")
-            button.setCheckable(True)
-            button.clicked.connect(callback)
-            button.clicked.connect(lambda _checked=False, btn=button: self._activate_nav(btn))
-            if index == 0:
-                button.setChecked(True)
-            self.nav_buttons.append(button)
-            sidebar_layout.addWidget(button)
-
-        sidebar_layout.addStretch()
-        footer = QLabel("Evidence workspace ready")
-        footer.setObjectName("muted")
-        sidebar_layout.addWidget(footer)
+    def _create_sidebar(self) -> ForensicSidebar:
+        sidebar = ForensicSidebar(self)
+        sidebar.navigation_requested.connect(self._on_sidebar_navigation)
+        if self.current_case:
+            sidebar.set_footer(f"Case: {self.current_case}")
         return sidebar
 
-    def _activate_nav(self, active_button):
-        for button in self.nav_buttons:
-            button.setChecked(button is active_button)
+    def _on_sidebar_navigation(self, nav_id: str) -> None:
+        """Route minimal sidebar — everything stays in the workspace."""
+        if self.load_controller.is_active:
+            return
+        routes = {
+            "dashboard": ("dashboard", "Dashboard", "Loading dashboard…"),
+            "device": ("device", "Device", "Loading device information…"),
+            "acquisition": ("acquisition", "Acquisition", "Loading acquisition workspace…"),
+            "evidence": ("evidence_hub", "Evidence Explorer", "Loading evidence explorer…"),
+            "cases": ("cases", "Cases", "Loading cases…"),
+            "settings": ("settings", "Settings", "Loading settings…"),
+        }
+        if nav_id not in routes:
+            return
+        page_id, title, loading_msg = routes[nav_id]
 
-    def _switch_page(self, index):
-        self.workspace.setCurrentIndex(index)
+        def _open() -> None:
+            self.navigator.replace_root(page_id, title)
+            self._sync_sidebar_for_page(page_id)
+            if nav_id == "evidence":
+                self._refresh_evidence_counts_async()
+            elif nav_id == "cases":
+                self.cases_hub.refresh(current_case=self.current_case)
+            elif nav_id == "acquisition":
+                self.acquisition_hub.refresh_logs()
+
+        self.load_controller.run_deferred(loading_msg, _open)
+
+    def _refresh_evidence_counts_async(self) -> None:
+        if not self.current_case:
+            return
+
+        def _work() -> Dict[str, int]:
+            return self._evidence_category_counts()
+
+        def _done(counts: Dict[str, int]) -> None:
+            self.evidence_hub.apply_counts(counts or {})
+
+        self.load_controller.run_background(
+            "Loading evidence statistics…",
+            _work,
+            _done,
+            parent=self,
+        )
+
+    def _refresh_contacts_async(self) -> None:
+        if not self.current_case or self._embedded_contacts_viewer is None:
+            return
+        case_number = self.current_case
+        device_uid = self._effective_device_id()
+
+        def _work():
+            from ui.contacts_viewer import load_contacts_payload
+
+            return load_contacts_payload(case_number, device_uid)
+
+        def _done(payload) -> None:
+            contacts, calls = payload
+            self._embedded_contacts_viewer.apply_loaded_data(contacts, calls)
+
+        self.load_controller.run_background(
+            "Loading contacts and call history…",
+            _work,
+            _done,
+            parent=self,
+        )
+
+    def _sync_sidebar_for_page(self, page_id: str) -> None:
+        if self.sidebar is None:
+            return
+        sidebar_map = {
+            "dashboard": "dashboard",
+            "device": "device",
+            "acquisition": "acquisition",
+            "evidence_hub": "evidence",
+            "evidence_category": "evidence",
+            "timeline": "evidence",
+            "applications": "evidence",
+            "messages": "evidence",
+            "contacts": "evidence",
+            "cases": "cases",
+            "settings": "settings",
+        }
+        nav_id = sidebar_map.get(page_id, "dashboard")
+        self.sidebar._set_active(nav_id)
+
+    def _on_evidence_hub_category(self, category: str, source: object) -> None:
+        if self.load_controller.is_active:
+            return
+        if category == "messages_hub":
+            self.load_controller.run_deferred("Opening messages…", lambda: self.navigator.push("messages", "Messages"))
+            return
+        if category == "calls_hub":
+            self._open_embedded_evidence("calls", None, title="Calls")
+            return
+        if category == "timeline":
+            self._open_embedded_timeline()
+            return
+        if category == "applications":
+            self._open_applications_hub()
+            return
+        if category == "contacts_hub":
+            self._open_contacts_hub()
+            return
+        label = category.replace("_", " ").title()
+        self._open_embedded_evidence(category, source if isinstance(source, str) else None, title=label)
+
+    def _open_contacts_hub(self) -> None:
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case", "Open or create a case first.")
+            return
+        case_number = self.current_case
+        device_uid = self._effective_device_id()
+
+        def _work():
+            from ui.contacts_viewer import load_contacts_payload
+
+            return load_contacts_payload(case_number, device_uid)
+
+        def _done(payload) -> None:
+            self.contacts_hub.ensure_loaded()
+            contacts, calls = payload
+            if self._embedded_contacts_viewer is not None:
+                self._embedded_contacts_viewer.apply_loaded_data(contacts, calls)
+            self.navigator.push("contacts", "Contacts")
+
+        self.load_controller.run_background(
+            "Loading contacts and call history…",
+            _work,
+            _done,
+            parent=self,
+        )
+
+    def _open_applications_hub(self) -> None:
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case", "Open or create a case first.")
+            return
+        case_number = self.current_case
+        device_uid = self._effective_device_id()
+
+        def _work():
+            from ui.pages.applications_hub import load_applications_entries
+
+            return load_applications_entries(case_number, device_uid)
+
+        def _done(payload) -> None:
+            evidence_root, entries = payload
+            self.applications_hub._case_number = case_number
+            self.applications_hub._device_uid = device_uid
+            self.applications_hub.apply_entries(evidence_root, entries)
+            self.navigator.push("applications", "Applications")
+
+        self.load_controller.run_background(
+            "Loading applications…",
+            _work,
+            _done,
+            parent=self,
+        )
+
+    def _open_embedded_timeline(self) -> None:
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case", "Open or create a case first.")
+            return
+
+        def _open() -> None:
+            if self.timeline_viewer is None:
+                viewer = TimelineViewer(case_number=self.current_case, device_uid=self._effective_device_id())
+                widget = viewer.detach_workspace_widget()
+                self._timeline_host_layout.addWidget(widget, stretch=1)
+                viewer.hide()
+                self.timeline_viewer = viewer
+            else:
+                self.timeline_viewer.case_number = self.current_case
+                self.timeline_viewer.device_uid = self._effective_device_id()
+                self.timeline_viewer.refresh()
+            self.navigator.push("timeline", "Timeline")
+
+        self.load_controller.run_deferred("Loading timeline…", _open)
+
+    def _open_embedded_evidence(
+        self,
+        category: str,
+        source: Optional[str],
+        *,
+        title: str,
+    ) -> None:
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case", "Open or create a case first.")
+            return
+
+        def _open() -> None:
+            viewer, ok = attach_evidence_viewer(
+                self,
+                self._evidence_explorer_layout,
+                case_number=self.current_case,
+                device_uid=self._effective_device_id(),
+                focus_category=category,
+                focus_source=source,
+                existing_viewer=self.evidence_viewer,
+            )
+            if ok and viewer is not None:
+                self.evidence_viewer = viewer
+                if viewer.device_uid:
+                    self.current_device = viewer.device_uid
+                viewer.start_acquisition_requested.connect(self._handle_start_acquisition_from_viewer)
+                viewer.open_fullscreen_requested.connect(self._show_fullscreen_preview)
+                self.navigator.push("evidence_category", title, params={"category": category, "source": source})
+
+        self.load_controller.run_deferred(f"Loading {title}…", _open)
+
+    def _show_fullscreen_preview(self, record: dict, neighbors: object) -> None:
+        device_root = None
+        if self.evidence_viewer is not None:
+            device_root = self.evidence_viewer._device_root()
+        neighbor_list = list(neighbors) if neighbors else [record]
+        self.fullscreen_overlay.show_record(record, neighbors=neighbor_list, device_root=device_root)
+        self.fullscreen_overlay.resize_to_parent()
+
+    def _open_messaging_app(self, app_key: str) -> None:
+        if app_key == "whatsapp":
+            if not self.current_case:
+                QMessageBox.warning(self, "No Case", "Open a case first.")
+                return
+            from ui.whatsapp_prepare_worker import run_whatsapp_prepare_async
+
+            def _on_prepared(ready: bool, message: str) -> None:
+                if not ready:
+                    return
+                self._embed_conversation_viewer()
+                self.messages_hub.show_conversation("whatsapp")
+                self.navigator.push("messages", "WhatsApp", params={"app": app_key})
+
+            run_whatsapp_prepare_async(
+                self,
+                case_number=self.current_case,
+                device_uid=self.current_device or "",
+                on_complete=_on_prepared,
+                progress_title="Loading Conversations",
+                show_success_dialog=False,
+            )
+            return
+        self._open_embedded_evidence("messages", app_key, title=f"Messages → {app_key.title()}")
+
+    def _embed_conversation_viewer(self) -> None:
+        if not self.current_case:
+            return
+
+        def _factory(app_key: str) -> QWidget:
+            if app_key != "whatsapp":
+                placeholder = QLabel(f"{app_key.title()} conversations will open here.")
+                placeholder.setObjectName("muted")
+                return placeholder
+            viewer = ConversationViewer(case_number=self.current_case, device_uid=self.current_device)
+            widget = viewer.takeCentralWidget()
+            viewer.hide()
+            self.conversation_viewer = viewer
+            return widget or QLabel("Conversation viewer unavailable.")
+
+        self.messages_hub.set_conversation_host_factory(_factory)
+
+    def _wire_workspace_providers(self) -> None:
+        self.cases_hub.set_case_list_provider(list_cases)
+        self.cases_hub.refresh(current_case=self.current_case)
+        self.evidence_hub.set_count_provider(self._evidence_category_counts)
+        self.contacts_hub.set_view_factory(self._build_contacts_widget)
+        self.acquisition_hub.set_log_provider(lambda: self.logs.toPlainText() if hasattr(self, "logs") else "")
+
+    def _build_contacts_widget(self) -> QWidget:
+        if not self.current_case:
+            host = QLabel("Open a case to view contacts.")
+            host.setObjectName("muted")
+            return host
+        viewer = ContactsViewer(
+            self.current_case,
+            self._effective_device_id(),
+            embedded=True,
+            load_on_init=False,
+        )
+        self._embedded_contacts_viewer = viewer
+        widget = viewer.takeCentralWidget()
+        viewer.hide()
+        return widget or QLabel("Contacts unavailable.")
+
+    def _evidence_category_counts(self) -> Dict[str, int]:
+        if not self.current_case:
+            return {}
+        try:
+            repo = self.evidence_manager.repository
+            counts = repo.count_by_category(case_number=self.current_case, device_uid=self._effective_device_id())
+            mapped: Dict[str, int] = {}
+            for key in ("images", "videos", "audio", "documents", "messages", "browser", "applications", "contacts", "deleted"):
+                mapped[key] = 0
+            for category, count in counts.items():
+                lower = (category or "").lower()
+                if "image" in lower:
+                    mapped["images"] = mapped.get("images", 0) + count
+                elif "video" in lower:
+                    mapped["videos"] = mapped.get("videos", 0) + count
+                elif "audio" in lower:
+                    mapped["audio"] = mapped.get("audio", 0) + count
+                elif "document" in lower:
+                    mapped["documents"] = mapped.get("documents", 0) + count
+                elif "message" in lower or "chat" in lower:
+                    mapped["messages"] = mapped.get("messages", 0) + count
+                elif "browser" in lower:
+                    mapped["browser"] = mapped.get("browser", 0) + count
+                elif "contact" in lower:
+                    mapped["contacts"] = mapped.get("contacts", 0) + count
+                elif "app" in lower:
+                    mapped["applications"] = mapped.get("applications", 0) + count
+                elif "recover" in lower or "deleted" in lower:
+                    mapped["deleted"] = mapped.get("deleted", 0) + count
+            mapped["applications"] = max(mapped.get("applications", 0), self._installed_app_count())
+            mapped["contacts"] = max(mapped.get("contacts", 0), self._device_contacts_count())
+            return mapped
+        except Exception:
+            return {}
+
+    def _installed_app_count(self) -> int:
+        device_id = self._effective_device_id()
+        if not self.current_case or not device_id:
+            return 0
+        evidence_root = self._build_case_path() / "devices" / device_id / "evidence"
+        if not evidence_root.exists():
+            return 0
+        try:
+            from core.acquisition.app_inventory import AppListCategory, load_inventory_from_evidence
+
+            entries = load_inventory_from_evidence(evidence_root)
+            return sum(
+                1
+                for entry in entries
+                if not entry.removed
+                and entry.category
+                in {
+                    AppListCategory.INSTALLED_USER.value,
+                    AppListCategory.INSTALLED_SYSTEM.value,
+                    AppListCategory.DISABLED_HIDDEN.value,
+                    AppListCategory.LAUNCHER_HIDDEN.value,
+                }
+            )
+        except Exception:
+            return 0
+
+    def _device_contacts_count(self) -> int:
+        device_id = self._effective_device_id()
+        if not self.current_case or not device_id:
+            return 0
+        evidence_root = self._build_case_path() / "devices" / device_id / "evidence"
+        if not evidence_root.exists():
+            return 0
+        try:
+            from core.device.contacts_loader import load_device_contacts
+
+            return len(load_device_contacts(evidence_root))
+        except Exception:
+            return 0
+
+    def _on_workspace_navigated(self, page_id: str, params: dict) -> None:
+        self._sync_sidebar_for_page(page_id)
+        if page_id == "evidence_hub":
+            self._refresh_evidence_counts_async()
+        if page_id == "cases":
+            self.cases_hub.refresh(current_case=self.current_case)
+        if page_id == "contacts":
+            self.contacts_hub.ensure_loaded()
+        if page_id == "acquisition":
+            self.acquisition_hub.refresh_logs()
+        if hasattr(self, "fullscreen_overlay"):
+            self.fullscreen_overlay.resize_to_parent()
+        if hasattr(self, "loading_overlay"):
+            self.loading_overlay.resize_to_parent()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "fullscreen_overlay"):
+            self.fullscreen_overlay.resize_to_parent()
+        if hasattr(self, "loading_overlay"):
+            self.loading_overlay.resize_to_parent()
+
+    def _open_evidence_scope(self, category: str, source: Optional[str] = None) -> None:
+        title = "All Evidence" if category == "all" else category.replace("_", " ").title()
+        self.navigator.replace_root("evidence_hub", "Evidence Explorer")
+        self._open_embedded_evidence(category, source, title=title)
+
+    def _navigate_dashboard(self) -> None:
+        self.navigator.replace_root("dashboard", "Dashboard")
+        if self.sidebar is not None:
+            self.sidebar._set_active("dashboard")
+
+    def _open_recent_cases_dialog(self) -> None:
+        cases = list_cases()
+        if not cases:
+            QMessageBox.information(self, "No Cases Found", "No previous cases were found.")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Open Case")
+        dialog.resize(480, 360)
+        layout = QVBoxLayout(dialog)
+        list_widget = QListWidget(dialog)
+        for case in cases:
+            case_number = case.get("case_number", "Unknown")
+            case_name = case.get("case_name", "Unknown")
+            item = QListWidgetItem(f"{case_number} — {case_name}")
+            item.setData(Qt.ItemDataRole.UserRole, case_number)
+            list_widget.addItem(item)
+        layout.addWidget(list_widget)
+
+        open_btn = QPushButton("Open Selected Case")
+        open_btn.setObjectName("primary-btn")
+
+        def _open_selected() -> None:
+            current = list_widget.currentItem()
+            if not current:
+                QMessageBox.warning(dialog, "No Selection", "Please select a case.")
+                return
+            case_number = current.data(Qt.ItemDataRole.UserRole)
+            case_row = load_case(case_number) or {}
+            self.current_case = case_number
+            self.case_data = case_row
+            if self.sidebar is not None:
+                self.sidebar.set_footer(f"Case: {case_number}")
+            self._restore_saved_device_context()
+            self._refresh_resume_banner()
+            self._load_existing_acquisition_summary()
+            self._update_extraction_button_state()
+            dialog.accept()
+
+        open_btn.clicked.connect(_open_selected)
+        layout.addWidget(open_btn)
+        dialog.exec()
+
+    def _close_current_case(self) -> None:
+        if not self.current_case:
+            QMessageBox.information(self, "Close Case", "No case is currently open.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "Close Case",
+            f"Close case '{self.current_case}' in this workspace?\n\nAcquisition data on disk is preserved.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.current_case = None
+        self.case_data = {}
+        if self.sidebar is not None:
+            self.sidebar.set_footer("Investigation workspace")
+        self._navigate_dashboard()
+        self._update_extraction_button_state()
+
+    def _show_tool_placeholder(self, title: str, description: str) -> None:
+        QMessageBox.information(self, title, f"{description}\n\nThis tool will be integrated in a future release.")
 
     def _create_dashboard_page(self):
         scroll_area = QScrollArea(self)
@@ -358,22 +837,6 @@ class DashboardWindow(QMainWindow):
         layout.addStretch()
         scroll_area.setWidget(page)
         return scroll_area
-
-    def _create_device_page(self):
-        page = QWidget(self)
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(18)
-        title = QLabel("Device Information")
-        title.setObjectName("page-title")
-        subtitle = QLabel("Connected device identity and acquisition readiness.")
-        subtitle.setObjectName("subtitle")
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
-        self.device_panel = DevicePanel(self)
-        layout.addWidget(self.device_panel)
-        layout.addStretch()
-        return page
 
     def _create_case_info_card(self):
         card = self._card("Case Information")
@@ -463,7 +926,7 @@ class DashboardWindow(QMainWindow):
         self.extract_btn.setMinimumHeight(46)
         self.extract_btn.setDisabled(True)
         self.extract_btn.clicked.connect(self.acquire_device)
-        self.view_evidence_btn = QPushButton("View Evidence")
+        self.view_evidence_btn = QPushButton("Open Evidence Explorer")
         self.view_evidence_btn.setEnabled(bool(self.current_case))
         self.view_evidence_btn.clicked.connect(self.open_evidence_viewer)
         controls.addWidget(self.extract_btn)
@@ -534,6 +997,8 @@ class DashboardWindow(QMainWindow):
         if not message:
             return
         self.logs.append(message)
+        if hasattr(self, "acquisition_hub"):
+            self.acquisition_hub.append_log(message)
 
     def _format_eta(self, seconds):
         if seconds is None:
@@ -591,6 +1056,8 @@ class DashboardWindow(QMainWindow):
             case_number = dialog.case_number_input.text().strip()
             if case_number:
                 self.current_case = case_number
+                if self.sidebar is not None:
+                    self.sidebar.set_footer(f"Case: {case_number}")
                 self.view_evidence_btn.setEnabled(True)
                 self._append_log("[SUCCESS] Case created successfully.")
                 self._append_log("[INFO] Ready for acquisition.")
@@ -725,31 +1192,21 @@ class DashboardWindow(QMainWindow):
         self.category_count_value.setText(str(category_total))
 
     def open_evidence_viewer(self):
-        if not self.current_case:
-            QMessageBox.warning(self, "No Case Selected", "Open or create a case to view evidence.")
-            return
+        self.sidebar._set_active("evidence")
 
-        viewer, opened = open_evidence_viewer_safe(
-            self,
-            case_number=self.current_case,
-            device_uid=self._effective_device_id(),
-            existing_viewer=self.evidence_viewer,
-        )
-        if viewer is not None:
-            if viewer.device_uid:
-                self.current_device = viewer.device_uid
-            viewer.start_acquisition_requested.connect(self._handle_start_acquisition_from_viewer)
-            self.evidence_viewer = viewer
+        def _open() -> None:
+            self.navigator.replace_root("evidence_hub", "Evidence Explorer")
+            self._refresh_evidence_counts_async()
+
+        self.load_controller.run_deferred("Loading evidence explorer…", _open)
 
     def open_timeline_viewer(self):
         if not self.current_case:
             QMessageBox.warning(self, "No Case Selected", "Open or create a case to view its timeline.")
             return
-
-        self.timeline_viewer = TimelineViewer(case_number=self.current_case, device_uid=self.current_device)
-        self.timeline_viewer.show()
-        self.timeline_viewer.raise_()
-        self.timeline_viewer.activateWindow()
+        self.sidebar._set_active("evidence")
+        self.navigator.replace_root("evidence_hub", "Evidence Explorer")
+        self._open_embedded_timeline()
 
     def open_conversation_viewer(self):
         if not self.current_case:
@@ -760,13 +1217,12 @@ class DashboardWindow(QMainWindow):
 
         def _on_prepared(ready: bool, message: str) -> None:
             if not ready:
-                if message:
-                    QMessageBox.information(self, "WhatsApp Backup", message)
                 return
-            self.conversation_viewer = ConversationViewer(case_number=self.current_case, device_uid=self.current_device)
-            self.conversation_viewer.show()
-            self.conversation_viewer.raise_()
-            self.conversation_viewer.activateWindow()
+            self.navigator.replace_root("messages", "Messages")
+            self.sidebar._set_active("evidence")
+            self._embed_conversation_viewer()
+            self.messages_hub.show_conversation("whatsapp")
+            self.navigator.push("messages", "WhatsApp", params={"app": "whatsapp"})
 
         run_whatsapp_prepare_async(
             self,
@@ -774,33 +1230,53 @@ class DashboardWindow(QMainWindow):
             device_uid=self.current_device or "",
             on_complete=_on_prepared,
             progress_title="Loading Conversations",
+            show_success_dialog=False,
         )
+
+    def open_contacts_viewer(self):
+        self.sidebar._set_active("evidence")
+        self.navigator.replace_root("evidence_hub", "Evidence Explorer")
+        self._open_contacts_hub()
+
+    def open_deleted_recovery_viewer(self):
+        self.sidebar._set_active("evidence")
+        self.navigator.replace_root("evidence_hub", "Evidence Explorer")
+        self._open_embedded_evidence("deleted", None, title="Deleted & Recovered")
+
+    def open_messages_viewer(self):
+        self.sidebar._set_active("evidence")
+        self.navigator.replace_root("messages", "Messages")
+
+    def open_installed_apps_viewer(self):
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case Selected", "Open or create a case to view installed applications.")
+            return
+        self.sidebar._set_active("evidence")
+        self.navigator.replace_root("evidence_hub", "Evidence Explorer")
+        self._open_applications_hub()
 
     def open_validation_viewer(self):
         if not self.current_case:
             QMessageBox.warning(self, "No Case Selected", "Open or create a case to view validation reports.")
             return
-
-        self.validation_viewer = ValidationViewer(case_number=self.current_case, device_uid=self.current_device)
-        self.validation_viewer.show()
-        self.validation_viewer.raise_()
-        self.validation_viewer.activateWindow()
+        self.navigator.replace_root("acquisition", "Acquisition")
+        self.acquisition_hub.tabs.setCurrentIndex(4)
+        self.sidebar._set_active("acquisition")
 
     def open_diagnostics_viewer(self):
         if not self.current_case:
             QMessageBox.warning(self, "No Case Selected", "Open or create a case to view acquisition diagnostics.")
             return
-
-        self.diagnostics_viewer = AcquisitionDiagnosticsViewer(case_number=self.current_case, device_uid=self.current_device)
-        self.diagnostics_viewer.show()
-        self.diagnostics_viewer.raise_()
-        self.diagnostics_viewer.activateWindow()
+        self.navigator.replace_root("acquisition", "Acquisition")
+        self.acquisition_hub.tabs.setCurrentIndex(5)
+        self.acquisition_hub.refresh_logs()
+        self.sidebar._set_active("acquisition")
 
     def _handle_start_acquisition_from_viewer(self):
-        """Bring the dashboard forward and trigger acquisition from the evidence viewer's empty state."""
-        if self.evidence_viewer is not None:
-            self.evidence_viewer.close()
-        self._switch_page(0)
+        """Bring acquisition forward from the evidence empty state."""
+        self.navigator.replace_root("acquisition", "Acquisition")
+        if self.sidebar is not None:
+            self.sidebar._set_active("acquisition")
         self.show()
         self.raise_()
         self.activateWindow()
@@ -873,14 +1349,35 @@ class DashboardWindow(QMainWindow):
         if action == CompletionAction.OPEN_EVIDENCE_VIEWER:
             self.open_evidence_viewer()
         elif action == CompletionAction.OPEN_REPORTS:
-            self._switch_page(2)
-            self.show()
-            self.raise_()
-            self.activateWindow()
+            self.navigator.replace_root("acquisition", "Acquisition")
+            self.acquisition_hub.tabs.setCurrentIndex(4)
         elif action == CompletionAction.START_NEW_ACQUISITION:
             QTimer.singleShot(0, self.acquire_device)
         elif action == CompletionAction.EXIT_APPLICATION:
             QApplication.quit()
+
+    def recover_stuck_ui(self) -> None:
+        """Close orphan dialogs and re-enable controls without restarting the app."""
+        from ui.ui_recovery import recover_application_ui
+
+        if self._telemetry_controller is not None:
+            try:
+                self._telemetry_controller.stop()
+            except Exception:
+                pass
+            self._telemetry_controller = None
+            self._telemetry_queue = None
+
+        if self._active_wizard is not None:
+            try:
+                self._active_wizard.stop_acquisition_telemetry()
+                self._active_wizard.reject()
+            except Exception:
+                pass
+            self._active_wizard = None
+
+        self.extract_btn.setEnabled(bool(self.current_case) and self.device_connected)
+        recover_application_ui(self, reenable_widgets=[self.extract_btn])
 
     @safe_slot
     def _on_wizard_acquisition_finished(self, result, device_root, device_id, wizard):
@@ -1050,7 +1547,7 @@ class DashboardWindow(QMainWindow):
         self.serial_value.setText(info.get("serial", "Not Connected"))
         self.battery_value.setText(info.get("battery", "Not Connected"))
         self.storage_value.setText(info.get("storage", "Not Connected"))
-        self.device_panel.update_device_info(info)
+        self.device_hub.device_panel.update_device_info(info)
 
     @safe_slot
     def refresh_device_status(self):

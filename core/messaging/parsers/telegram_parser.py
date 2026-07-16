@@ -10,6 +10,7 @@ from core.messaging.models import (
     CONVERSATION_CHANNEL,
     CONVERSATION_GROUP,
     CONVERSATION_PRIVATE,
+    MESSAGE_TYPE_CALL,
     MESSAGE_TYPE_LOCATION,
     MESSAGE_TYPE_TEXT,
     MESSAGE_TYPE_UNKNOWN,
@@ -17,6 +18,7 @@ from core.messaging.models import (
     Conversation,
     ConversationMember,
     Message,
+    MessageCall,
     MessageLocation,
     MessageReaction,
     Participant,
@@ -30,6 +32,7 @@ from core.messaging.parser_base import (
     ParserSource,
 )
 from core.messaging.parsers.telegram_db_reader import (
+    TelegramCallRow,
     TelegramChatRow,
     TelegramDatabaseReader,
     TelegramDialogRow,
@@ -57,6 +60,7 @@ class TelegramParser(MessagingParser):
             evidence_root,
         ]
         seen: Set[str] = set()
+        package_by_name = {pkg.package_name: pkg for pkg in iter_active_packages()}
         for root in search_roots:
             if not root.exists():
                 continue
@@ -67,11 +71,21 @@ class TelegramParser(MessagingParser):
                     resolved = str(candidate.resolve())
                     if resolved in seen:
                         continue
+                    package_name = "org.telegram.messenger"
+                    for part in candidate.parts:
+                        if part in package_by_name:
+                            package_name = part
+                            break
+                    package_config = package_by_name.get(package_name, next(iter(package_by_name.values())))
                     sources.append(
                         ParserSource(
                             path=resolved,
-                            description=f"Telegram database ({candidate.name})",
-                            metadata={"package": "org.telegram.messenger", "filename": candidate.name},
+                            description=f"{package_config.display_name} database ({candidate.name})",
+                            metadata={
+                                "package": package_config.package_name,
+                                "app_key": package_config.app_key,
+                                "filename": candidate.name,
+                            },
                         )
                     )
                     seen.add(resolved)
@@ -93,6 +107,7 @@ class TelegramParser(MessagingParser):
 
         with TelegramDatabaseReader(source.path) as reader:
             parsed.warnings.extend(reader.warnings)
+            conversation_by_uid: Dict[int, ParsedConversation] = {}
             for dialog in reader.iter_dialogs():
                 try:
                     parsed_conversation, dialog_timeline = self._parse_dialog(
@@ -104,13 +119,32 @@ class TelegramParser(MessagingParser):
                         parsed.warnings,
                     )
                     parsed.conversations.append(parsed_conversation)
+                    conversation_by_uid[dialog.uid] = parsed_conversation
                     parsed.timeline_events.extend(dialog_timeline)
                 except Exception as exc:
                     parsed.warnings.append(f"Failed to parse conversation {dialog.uid}: {exc}")
 
             for call in reader.iter_call_log():
                 try:
-                    parsed.timeline_events.append(self._timeline_for_call(call))
+                    if call.uid not in conversation_by_uid:
+                        synthetic_dialog = TelegramDialogRow(dialog_uid=call.uid, uid=call.uid)
+                        parsed_conversation, dialog_timeline = self._parse_dialog(
+                            context,
+                            source,
+                            reader,
+                            synthetic_dialog,
+                            evidence_root,
+                            parsed.warnings,
+                            include_messages=False,
+                        )
+                        parsed.conversations.append(parsed_conversation)
+                        conversation_by_uid[call.uid] = parsed_conversation
+                        parsed.timeline_events.extend(dialog_timeline)
+
+                    call_message, call_timeline = self._map_call_to_message(reader, call)
+                    if call_message is not None:
+                        conversation_by_uid[call.uid].messages.append(call_message)
+                    parsed.timeline_events.extend(call_timeline)
                 except Exception as exc:
                     parsed.warnings.append(f"Failed to parse call log entry {call.call_id}: {exc}")
 
@@ -124,16 +158,19 @@ class TelegramParser(MessagingParser):
         dialog: TelegramDialogRow,
         evidence_root: Path,
         warnings: List[str],
+        *,
+        include_messages: bool = True,
     ) -> tuple[ParsedConversation, List[ParsedTimelineEvent]]:
         chat = reader.chat_for_uid(dialog.uid)
         user = reader.user_for_uid(dialog.uid) if not chat else None
+        app_key = str(source.metadata.get("app_key") or self.app_key)
         conversation_type = self._resolve_conversation_type(dialog.uid, chat, user)
         conversation_name = self._resolve_conversation_name(dialog.uid, chat, user)
 
         conversation = Conversation(
             case_number=context.case_number,
             device_uid=context.device_uid,
-            app_key=self.app_key,
+            app_key=app_key,
             external_conversation_id=uid_to_external_id(dialog.uid),
             conversation_name=conversation_name,
             conversation_type=conversation_type,
@@ -210,20 +247,21 @@ class TelegramParser(MessagingParser):
             )
 
         messages: List[Message] = []
-        for row in reader.iter_messages_for_dialog(dialog):
-            try:
-                message, message_timeline = self._map_message_row(
-                    reader,
-                    row,
-                    dialog,
-                    evidence_root,
-                    seen_profiles,
-                    participants,
-                )
-                messages.append(message)
-                timeline_events.extend(message_timeline)
-            except Exception as exc:
-                warnings.append(f"Skipped corrupted message {row.message_id} in {dialog.uid}: {exc}")
+        if include_messages:
+            for row in reader.iter_messages_for_dialog(dialog):
+                try:
+                    message, message_timeline = self._map_message_row(
+                        reader,
+                        row,
+                        dialog,
+                        evidence_root,
+                        seen_profiles,
+                        participants,
+                    )
+                    messages.append(message)
+                    timeline_events.extend(message_timeline)
+                except Exception as exc:
+                    warnings.append(f"Skipped corrupted message {row.message_id} in {dialog.uid}: {exc}")
 
         parsed_conversation = ParsedConversation(
             conversation=conversation,
@@ -508,6 +546,50 @@ class TelegramParser(MessagingParser):
             )
         ]
 
+    def _map_call_to_message(
+        self,
+        reader: TelegramDatabaseReader,
+        call: TelegramCallRow,
+    ) -> tuple[Optional[Message], List[ParsedTimelineEvent]]:
+        timeline_events = [self._timeline_for_call(call)]
+
+        call_kind = "video" if call.video else "voice"
+        direction = "outgoing" if call.outgoing else "incoming"
+        if call.missed:
+            body = f"Missed {call_kind} call"
+        elif call.duration and call.duration > 0:
+            body = f"{direction.capitalize()} {call_kind} call ({call.duration}s)"
+        else:
+            body = f"{direction.capitalize()} {call_kind} call"
+
+        call_record = MessageCall(
+            call_type=call_kind,
+            call_direction=direction,
+            duration_seconds=call.duration,
+            started_time=normalize_timestamp(call.date),
+            participant_external_id=uid_to_external_id(call.uid),
+            metadata={
+                "missed": call.missed,
+                "call_id": call.call_id,
+            },
+        )
+        message = Message(
+            external_message_id=f"tg-call-{call.call_id}",
+            timestamp_utc=normalize_timestamp(call.date),
+            message_type=MESSAGE_TYPE_CALL,
+            sender_external_id="self" if call.outgoing else uid_to_external_id(call.uid),
+            receiver_external_id=uid_to_external_id(call.uid) if call.outgoing else "self",
+            body=body,
+            call=call_record,
+            metadata={
+                "call_id": call.call_id,
+                "video": call.video,
+                "missed": call.missed,
+                "duration": call.duration,
+            },
+        )
+        return message, timeline_events
+
     @staticmethod
     def _timeline_for_call(call) -> ParsedTimelineEvent:
         call_kind = "video" if call.video else "voice"
@@ -545,11 +627,25 @@ class TelegramParser(MessagingParser):
             "telegram_audio",
             "telegram_documents",
             "telegram_media",
+            "Telegram Images",
+            "Telegram Video",
+            "Telegram Documents",
+            "Telegram Audio",
+            "Telegram Voice Messages",
+            "Telegram Animated Gifs",
+            "Telegram Stickers",
+            "Telegram Profile Photos",
         )
         for folder in search_dirs:
-            candidate = evidence_root / folder / filename
-            if candidate.exists():
-                return str(candidate)
+            direct = evidence_root / folder / filename
+            if direct.exists():
+                return str(direct)
+            for candidate in evidence_root.rglob(folder):
+                if candidate.is_dir():
+                    nested = candidate / filename
+                    if nested.exists():
+                        return str(nested)
         for candidate in evidence_root.rglob(filename):
-            return str(candidate)
+            if candidate.is_file():
+                return str(candidate)
         return None

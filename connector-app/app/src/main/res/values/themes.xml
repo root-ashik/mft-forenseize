@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.MFTConnector" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/connector_green</item>
+        <item name="colorPrimaryVariant">@color/connector_dark</item>
+        <item name="colorOnPrimary">@color/connector_white</item>
+        <item name="android:statusBarColor">@color/connector_dark</item>
+    </style>
+</resources>

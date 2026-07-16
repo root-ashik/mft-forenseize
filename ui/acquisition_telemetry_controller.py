@@ -14,18 +14,19 @@ from typing import Optional
 
 from PySide6.QtCore import QObject, QTimer
 from PySide6.QtGui import QTextCursor
-from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QTextEdit
+from PySide6.QtWidgets import QLabel, QProgressBar, QTextEdit
 
 from core.ui.acquisition_telemetry_queue import AcquisitionTelemetryQueue
 from core.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-POLL_INTERVAL_MS = 200
+POLL_INTERVAL_MS = 250
 WATCHDOG_INTERVAL_MS = 1000
-PROGRESS_MIN_INTERVAL_SEC = 0.2  # max 5 updates/sec
-LOG_MIN_INTERVAL_SEC = 0.1  # max 10 updates/sec
-MAX_LOG_LINES = 500
+PROGRESS_MIN_INTERVAL_SEC = 0.25  # max 4 updates/sec
+LOG_MIN_INTERVAL_SEC = 0.35  # max ~3 log batches/sec
+MAX_LOG_LINES = 300
+MAX_LOG_LINES_PER_FLUSH = 5
 
 
 class AcquisitionTelemetryController(QObject):
@@ -99,9 +100,8 @@ class AcquisitionTelemetryController(QObject):
             self._last_progress_apply = now
 
         if batch.logs:
-            self._pending_logs.extend(batch.logs)
+            self._pending_logs.extend(line for line in batch.logs if self._should_display_log(line))
         self._flush_pending_logs()
-        self._pump_ui_events()
 
     def _apply_telemetry(self, telemetry: object) -> None:
         percent = int(getattr(telemetry, "percent", 0) or 0)
@@ -144,6 +144,14 @@ class AcquisitionTelemetryController(QObject):
         ]
         self._status_label.setText("\n".join(lines))
 
+    def _should_display_log(self, line: str) -> bool:
+        upper = line.upper()
+        if "ADB START" in upper or "ADB ERROR" in upper or "ADB END" in upper or "ADB TIMEOUT" in upper:
+            return False
+        if "DISCOVERY INVENTORY START" in upper or "DISCOVERY INVENTORY END" in upper:
+            return False
+        return True
+
     def _flush_pending_logs(self, *, force: bool = False) -> None:
         if not self._pending_logs:
             return
@@ -152,11 +160,9 @@ class AcquisitionTelemetryController(QObject):
             return
 
         lines_to_apply: list[str] = []
-        while self._pending_logs and (
-            force or len(lines_to_apply) < 10 or now - self._last_log_apply >= LOG_MIN_INTERVAL_SEC
-        ):
+        while self._pending_logs and len(lines_to_apply) < (MAX_LOG_LINES_PER_FLUSH if not force else 50):
             lines_to_apply.append(self._pending_logs.popleft())
-            if not force and len(lines_to_apply) >= 10:
+            if not force and len(lines_to_apply) >= MAX_LOG_LINES_PER_FLUSH:
                 break
 
         for line in lines_to_apply:
@@ -170,11 +176,6 @@ class AcquisitionTelemetryController(QObject):
         if lines_to_apply:
             self._mark_ui_updated(now)
             self._last_log_apply = now
-
-    def _pump_ui_events(self) -> None:
-        app = QApplication.instance()
-        if app is not None:
-            app.processEvents()
 
     def _trim_log_view(self) -> None:
         if self._log_edit is None:

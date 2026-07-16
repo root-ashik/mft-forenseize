@@ -98,6 +98,16 @@ class AndroidSystemParser(SystemParser):
         if any((evidence_root / folder).exists() for folder in _MEDIA_KIND_BY_FOLDER):
             sources.append(ParserSource(path=str(evidence_root), description="Android media", metadata={"kind": "media"}))
 
+        inventory_path = evidence_root / "applications" / "applications_inventory.json"
+        if inventory_path.exists():
+            sources.append(
+                ParserSource(
+                    path=str(inventory_path),
+                    description="Application inventory",
+                    metadata={"kind": "applications_inventory"},
+                )
+            )
+
         return sources
 
     def validate(self, context: ParserContext, source: ParserSource) -> bool:
@@ -118,6 +128,7 @@ class AndroidSystemParser(SystemParser):
             "downloads": self._parse_downloads,
             "documents": self._parse_documents,
             "media": self._parse_media,
+            "applications_inventory": self._parse_applications_inventory,
         }.get(kind)
         if handler is None:
             return ParsedSystemData(warnings=[f"Unknown Android system source kind: {kind!r}"])
@@ -163,6 +174,7 @@ class AndroidSystemParser(SystemParser):
                     InstalledApplication(
                         external_application_id=raw["package_name"],
                         package_name=raw["package_name"],
+                        app_label=raw.get("app_label"),
                         version_name=raw.get("version_name"),
                         install_time=raw.get("install_time"),
                         update_time=raw.get("update_time"),
@@ -183,6 +195,39 @@ class AndroidSystemParser(SystemParser):
                 )
             except Exception as exc:
                 warnings.append(f"Failed to parse permission row: {exc}")
+
+        return ParsedSystemData(sources=[parsed_source], warnings=warnings)
+
+    def _parse_applications_inventory(self, context: ParserContext, source: ParserSource) -> ParsedSystemData:
+        import json
+
+        payload = json.loads(self._read_text(source.path))
+        parsed_source = ParsedSystemSource(source=self._base_source(context))
+        warnings: List[str] = []
+
+        for raw in payload.get("applications", []):
+            try:
+                parsed_source.applications.append(
+                    InstalledApplication(
+                        external_application_id=raw["package_name"],
+                        package_name=raw["package_name"],
+                        app_label=raw.get("app_label"),
+                        version_name=raw.get("version_name"),
+                        removed_flag=1 if raw.get("removed") else 0,
+                        metadata={
+                            "category": raw.get("category"),
+                            "hidden": raw.get("hidden"),
+                            "disabled": raw.get("disabled"),
+                            "system_app": raw.get("system_app"),
+                            "launcher_visible": raw.get("launcher_visible"),
+                            "apk_acquired": raw.get("apk_acquired"),
+                            "local_apk_path": raw.get("local_apk_path"),
+                            "apk_path": raw.get("apk_path"),
+                        },
+                    )
+                )
+            except Exception as exc:
+                warnings.append(f"Failed to parse inventory row {raw.get('package_name')}: {exc}")
 
         return ParsedSystemData(sources=[parsed_source], warnings=warnings)
 

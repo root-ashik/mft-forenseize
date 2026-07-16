@@ -151,14 +151,6 @@ def run_acquisition_completion_pipeline(
     def _emit_progress(percent: int, detail: str) -> None:
         if progress_callback:
             progress_callback(percent, detail)
-        try:
-            from PySide6.QtWidgets import QApplication
-
-            app = QApplication.instance()
-            if app is not None:
-                app.processEvents()
-        except Exception:
-            pass
 
     log_lifecycle(ACQUISITION_COMPLETE, f"case={case_number} device={device_uid}")
     summary = result.get("summary") or {}

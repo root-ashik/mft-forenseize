@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from core.messaging.whatsapp_backup_decrypt import (
     decrypt_whatsapp_backup,
@@ -16,6 +16,8 @@ from core.messaging.whatsapp_key_resolver import find_key_files, resolve_backup_
 from core.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+ProgressCallback = Callable[[int, str, str], None]
 
 
 def discover_crypt_backups(evidence_root: Path | str) -> List[Path]:
@@ -51,6 +53,9 @@ def decrypt_wa_db_backups(
     *,
     hex_key: Optional[str] = None,
     force: bool = False,
+    progress_callback: Optional[ProgressCallback] = None,
+    progress_start: int = 45,
+    progress_end: int = 60,
 ) -> Dict[str, object]:
     """Decrypt acquired ``wa.db.crypt*`` contact databases when a key is available."""
     root = Path(evidence_root)
@@ -72,7 +77,11 @@ def decrypt_wa_db_backups(
     if key is None:
         result["errors"].append("No decryption key available for wa.db contact database.")
         return result
-    for encrypted in backups:
+    for index, encrypted in enumerate(backups):
+        if progress_callback is not None:
+            span = max(progress_end - progress_start, 1)
+            percent = progress_start + int(span * index / max(len(backups), 1))
+            progress_callback(percent, "Decrypting WhatsApp backups", f"Decrypting {encrypted.name}")
         output = decrypted_output_path(encrypted, root)
         if output.exists() and not force and output.stat().st_size > 0:
             result["skipped"].append({"encrypted": str(encrypted), "output": str(output), "reason": "already_decrypted"})
@@ -92,6 +101,7 @@ def decrypt_acquired_backups(
     *,
     hex_key: Optional[str] = None,
     force: bool = False,
+    progress_callback: Optional[ProgressCallback] = None,
 ) -> Dict[str, object]:
     """Decrypt all acquired crypt backups when a key is available."""
     root = Path(evidence_root)
@@ -122,7 +132,10 @@ def decrypt_acquired_backups(
         )
         return result
 
-    for encrypted in backups:
+    for index, encrypted in enumerate(backups):
+        if progress_callback is not None:
+            percent = 8 + int(36 * index / max(len(backups), 1))
+            progress_callback(percent, "Decrypting WhatsApp backups", f"Decrypting {encrypted.name}")
         output = decrypted_output_path(encrypted, root)
         if output.exists() and not force and output.stat().st_size > 0:
             result["skipped"].append({"encrypted": str(encrypted), "output": str(output), "reason": "already_decrypted"})
@@ -141,7 +154,14 @@ def decrypt_acquired_backups(
             result["errors"].append(f"{encrypted.name}: {decrypt_result.error}")
             logger.warning("Failed to decrypt %s: %s", encrypted, decrypt_result.error)
 
-    wa_result = decrypt_wa_db_backups(root, hex_key=hex_key, force=force)
+    wa_result = decrypt_wa_db_backups(
+        root,
+        hex_key=hex_key,
+        force=force,
+        progress_callback=progress_callback,
+        progress_start=45,
+        progress_end=60,
+    )
     result["wa_db"] = wa_result
     if wa_result.get("errors"):
         result["errors"].extend(wa_result["errors"])

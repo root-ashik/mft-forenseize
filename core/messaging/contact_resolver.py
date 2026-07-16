@@ -284,6 +284,7 @@ class ContactResolver:
         self._lid_to_phone: Dict[str, str] = {}
         self._lid_display_names: Dict[str, str] = {}
         self._wa_names: Dict[str, str] = {}
+        self._telegram_names: Dict[str, str] = {}
         self._participant_names: Dict[str, str] = {}
         self._loaded = False
 
@@ -294,6 +295,7 @@ class ContactResolver:
         self._lid_to_phone = {}
         self._lid_display_names = {}
         self._wa_names = {}
+        self._telegram_names = {}
         self._participant_names = {}
         self._loaded = False
 
@@ -311,6 +313,9 @@ class ContactResolver:
             self._lid_to_phone = _load_lid_to_phone_map(self.evidence_root)
             self._lid_display_names = _load_lid_display_names(self.evidence_root)
             self._wa_names.update(self._lid_display_names)
+            from core.messaging.telegram_contact_loader import load_telegram_contact_names
+
+            self._telegram_names = load_telegram_contact_names(self.evidence_root)
         self._participant_names = self._load_participant_names()
         self._wa_names.update(_load_conversation_display_names(self.db_path, self.case_number, self.device_uid))
         self._loaded = True
@@ -389,6 +394,12 @@ class ContactResolver:
             return self._jid_labels[user]
         if user in self._participant_names:
             return self._participant_names[user]
+        if identifier and str(identifier).startswith("tg-"):
+            tg_key = str(identifier).strip()
+            if tg_key in self._telegram_names:
+                return self._telegram_names[tg_key]
+        if user in self._telegram_names:
+            return self._telegram_names[user]
         if user in self._wa_names:
             return self._wa_names[user]
         phone_digits = self._phone_for_identifier(identifier)
@@ -409,9 +420,17 @@ class ContactResolver:
         self.load()
         subject = (summary.get("conversation_name") or "").strip()
         external = (summary.get("external_conversation_id") or "").strip()
+        app_key = (summary.get("app_key") or "").strip()
 
         if subject and not _is_numeric_label(subject):
             return subject
+
+        if app_key.startswith("telegram") and external.startswith("tg-"):
+            if external in self._telegram_names:
+                return self._telegram_names[external]
+            uid = external.removeprefix("tg-")
+            if uid in self._telegram_names:
+                return self._telegram_names[uid]
 
         for candidate in (external, subject):
             resolved = self.resolve_identifier_name(candidate)

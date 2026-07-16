@@ -245,7 +245,9 @@ class WhatsAppParserTests(unittest.TestCase):
 
         self.engine.execute_parser("whatsapp", self._context(), publish_timeline=False)
         messages = self.message_repository.filter(case_number=self.case_number, device_uid=self.device_uid)
-        attachment_message = next(message for message in messages if message.get("attachment_id"))
+        attachment_message = next(
+            message for message in messages if message.get("external_message_id") == "wa-msg-3"
+        )
         attachments = self.attachment_repository.list_by_message(attachment_message["message_id"])
         self.assertGreaterEqual(len(attachments), 1)
         self.assertEqual(attachments[0]["evidence_id"], evidence_row["id"])

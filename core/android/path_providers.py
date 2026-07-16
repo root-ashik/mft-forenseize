@@ -169,6 +169,21 @@ class TelegramPathProvider:
                 evidence_subfolder="telegram_media",
             ),
             TelegramArtifactTarget(
+                key=f"{pkg}.trash",
+                label=f"{package.display_name} Trash",
+                remote_paths=_dedupe(
+                    [
+                        f"{root}/Android/media/{pkg}/{package.media_folder_name}/.Trash"
+                        for root in _roots(self.storage)
+                    ]
+                    + [
+                        f"{root}/{package.media_folder_name}/.Trash"
+                        for root in _roots(self.storage)
+                    ]
+                ),
+                evidence_subfolder="telegram_media",
+            ),
+            TelegramArtifactTarget(
                 key=f"{pkg}.databases",
                 label=f"{package.display_name} Databases",
                 remote_paths=_dedupe(db_paths),

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
+
+ProgressCallback = Callable[[int, str, str], None]
 
 from PySide6.QtWidgets import (
     QDialog,
@@ -20,6 +22,34 @@ from core.messaging.whatsapp_decrypt_pipeline import decrypt_acquired_backups
 from core.messaging.whatsapp_key_resolver import has_encrypted_backups, resolve_backup_key
 from core.messaging.whatsapp_key_store import clear_hex_key, device_root_from_evidence, save_hex_key
 from database.case_manager import case_manager
+
+
+def build_success_message(result: Dict[str, object]) -> str:
+    """User-facing summary when decrypt/parse completes successfully."""
+    if result.get("skipped_parse"):
+        return "WhatsApp chats are already loaded for this device."
+
+    decrypted = [item for item in (result.get("decrypted") or []) if isinstance(item, dict)]
+    skipped = [item for item in (result.get("skipped") or []) if isinstance(item, dict)]
+    parse_result = result.get("parse_result") if isinstance(result.get("parse_result"), dict) else {}
+
+    lines = []
+    if decrypted:
+        lines.append(f"Decrypted {len(decrypted)} WhatsApp backup file(s).")
+    elif skipped:
+        lines.append(f"Using {len(skipped)} previously decrypted WhatsApp backup file(s).")
+
+    if result.get("parsed"):
+        sources = int(parse_result.get("sources_processed") or 0)
+        messages = int(parse_result.get("new_messages") or 0)
+        if sources or messages:
+            lines.append(f"Loaded {sources} database source(s) with {messages:,} new message(s).")
+        else:
+            lines.append("WhatsApp chat databases parsed successfully.")
+    elif result.get("prepared"):
+        lines.append("WhatsApp backups are ready. Open Conversations to browse chats.")
+
+    return "\n".join(lines) if lines else "WhatsApp backup preparation completed."
 
 
 def summarize_prepare_result(result: Dict[str, object]) -> Tuple[bool, str]:
@@ -60,7 +90,7 @@ def summarize_prepare_result(result: Dict[str, object]) -> Tuple[bool, str]:
         if len(errors) == 1:
             return False, errors[0]
         return False, f"{len(errors)} backup files could not be decrypted. First error: {errors[0]}"
-    return True, ""
+    return True, build_success_message(result)
 
 
 def ensure_whatsapp_key_on_main_thread(
@@ -158,8 +188,15 @@ def prepare_whatsapp_backups(
     db_path: Optional[str] = None,
     prompt_if_needed: bool = True,
     skip_parse_if_ready: bool = False,
+    progress_callback: Optional[ProgressCallback] = None,
 ) -> Dict[str, object]:
     """Decrypt acquired crypt backups and parse chats when a key is available."""
+
+    def _progress(percent: int, status: str, detail: str = "") -> None:
+        if progress_callback is not None:
+            progress_callback(max(0, min(100, int(percent))), status, detail)
+
+    _progress(0, "Preparing WhatsApp backups", "Checking acquired evidence")
     evidence_root = evidence_root_for_device(case_number, device_uid)
     summary: Dict[str, object] = {
         "evidence_root": str(evidence_root) if evidence_root else None,
@@ -174,10 +211,12 @@ def prepare_whatsapp_backups(
         summary["prepared"] = True
         summary["parsed"] = True
         summary["skipped_parse"] = True
+        _progress(100, "WhatsApp chats ready", "Existing conversations found in case database")
         return summary
 
     if not has_encrypted_backups(evidence_root):
         summary["prepared"] = True
+        _progress(100, "No encrypted backups", "Using plain databases from acquisition")
         return summary
 
     key = resolve_backup_key(evidence_root)
@@ -192,7 +231,8 @@ def prepare_whatsapp_backups(
         summary["error"] = "WhatsApp backup key required to decrypt local backups."
         return summary
 
-    decrypt_summary = decrypt_acquired_backups(evidence_root)
+    _progress(8, "Decrypting WhatsApp backups", "Unlocking msgstore.db from local evidence")
+    decrypt_summary = decrypt_acquired_backups(evidence_root, progress_callback=_progress)
     summary.update(decrypt_summary)
 
     errors = [str(item) for item in (decrypt_summary.get("errors") or [])]
@@ -212,7 +252,7 @@ def prepare_whatsapp_backups(
             hex_key = prompt_whatsapp_backup_key(parent)
             if hex_key:
                 save_hex_key(device_root_from_evidence(evidence_root), hex_key)
-                decrypt_summary = decrypt_acquired_backups(evidence_root, force=True)
+                decrypt_summary = decrypt_acquired_backups(evidence_root, force=True, progress_callback=_progress)
                 summary.update(decrypt_summary)
 
     summary["prepared"] = bool(decrypt_summary.get("decrypted") or decrypt_summary.get("skipped"))
@@ -224,19 +264,27 @@ def prepare_whatsapp_backups(
 
     if summary["prepared"]:
         try:
+            _progress(60, "Parsing WhatsApp chats", "Starting chat database import…")
             engine = create_messaging_engine(db_path=db_path)
             context = ParserContext(
                 case_number=case_number,
                 device_uid=device_uid,
                 evidence_root=str(evidence_root),
+                progress_callback=_progress,
+                lightweight_storage=True,
             )
-            parse_result = engine.execute_parser("whatsapp", context, publish_timeline=True)
+            parse_result = engine.execute_parser(
+                "whatsapp",
+                context,
+                publish_timeline=False,
+            )
             summary["parsed"] = parse_result.get("sources_processed", 0) > 0
             summary["parse_result"] = parse_result
         except Exception as exc:
             summary["parsed"] = False
             summary["parse_error"] = str(exc)
 
+    _progress(100, "WhatsApp preparation complete", build_success_message(summary))
     return summary
 
 

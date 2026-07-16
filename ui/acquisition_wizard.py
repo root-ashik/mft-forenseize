@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from PySide6.QtCore import QThread, QObject, Signal, QTimer
-from PySide6.QtGui import QTextCursor
+from PySide6.QtCore import QThread, QObject, Signal, QTimer, Qt, QSize
+from PySide6.QtGui import QGuiApplication, QTextCursor
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QTextEdit,
     QVBoxLayout,
@@ -24,12 +26,13 @@ from PySide6.QtWidgets import (
 
 from core.acquisition.estimate import estimate_acquisition
 from core.acquisition.investigation_types import DEFAULT_INVESTIGATION_TYPE, list_investigation_types
+from core.connector.permissions import format_connector_permission_status
 from core.extraction_manager import ExtractionManager
 from database.case_manager import load_case
 from core.ui.acquisition_telemetry_queue import AcquisitionTelemetryQueue
 from core.debug.crash_handler import wrap_qthread_worker_run
 from ui.acquisition_telemetry_controller import AcquisitionTelemetryController
-from ui.connector_prompts import prompt_connector_uninstall
+from ui.connector_prompts import prompt_connector_uninstall, show_acquisition_success
 from ui.qt_helpers import connect_queued
 from ui.acquisition_lifecycle import ACQUISITION_COMPLETE, log_lifecycle
 
@@ -160,9 +163,78 @@ class AcquisitionWizard(QDialog):
         self._telemetry_controller: Optional[AcquisitionTelemetryController] = None
 
         self.setWindowTitle("Intelligent Acquisition Manager")
-        self.resize(920, 720)
+        self.setWindowFlags(
+            Qt.WindowType.Dialog
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowCloseButtonHint
+            | Qt.WindowType.WindowSystemMenuHint
+        )
+        self.setSizeGripEnabled(False)
         self._build_ui()
+        self._apply_window_constraints()
         self._load_case_page()
+
+    def sizeHint(self) -> QSize:
+        return QSize(600, 460)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._apply_window_constraints()
+
+    def reject(self) -> None:
+        self._stop_background_work()
+        super().reject()
+
+    def _stop_background_work(self) -> None:
+        self._stop_telemetry_controller()
+        for thread in (
+            self._scan_thread,
+            self._probe_thread,
+            self._connector_thread,
+            self._acq_thread,
+        ):
+            if thread is not None and thread.isRunning():
+                thread.quit()
+                thread.wait(2000)
+
+    def _apply_window_constraints(self) -> None:
+        """Keep the wizard compact and always within the visible screen."""
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is None:
+            self.resize(600, 460)
+            return
+
+        available = screen.availableGeometry()
+        max_w = max(480, int(available.width() * 0.88))
+        max_h = max(360, int(available.height() * 0.88))
+        self.setMaximumSize(max_w, max_h)
+
+        width = min(600, max_w)
+        height = min(460, max_h)
+        self.setMinimumSize(min(480, max_w), min(360, max_h))
+        self.resize(width, height)
+
+        if self.parentWidget() is not None:
+            center = self.parentWidget().frameGeometry().center()
+        else:
+            center = available.center()
+        x = center.x() - width // 2
+        y = center.y() - height // 2
+        x = max(available.x(), min(x, available.right() - width + 1))
+        y = max(available.y(), min(y, available.bottom() - height + 1))
+        self.move(x, y)
+
+    def _wrap_in_scroll_area(self, inner: QWidget) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea(page)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(inner)
+        layout.addWidget(scroll)
+        return page
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -171,6 +243,7 @@ class AcquisitionWizard(QDialog):
         layout.addWidget(self.step_label)
 
         self.stack = QStackedWidget(self)
+        self.stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.stack.addWidget(self._build_case_page())
         self.stack.addWidget(self._build_device_page())
         self.stack.addWidget(self._build_connector_page())
@@ -187,7 +260,7 @@ class AcquisitionWizard(QDialog):
         self.next_btn = QPushButton("Next")
         self.next_btn.setObjectName("primary-btn")
         self.next_btn.clicked.connect(self._go_next)
-        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn = QPushButton("Close")
         self.cancel_btn.clicked.connect(self.reject)
         nav.addWidget(self.back_btn)
         nav.addStretch()
@@ -202,19 +275,19 @@ class AcquisitionWizard(QDialog):
         return card
 
     def _build_case_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
+        inner = QWidget()
+        layout = QVBoxLayout(inner)
         card = self._card()
         self.case_summary = QLabel()
         self.case_summary.setWordWrap(True)
         card.layout().addWidget(self.case_summary)
         layout.addWidget(card)
         layout.addStretch()
-        return page
+        return self._wrap_in_scroll_area(inner)
 
     def _build_device_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
+        inner = QWidget()
+        layout = QVBoxLayout(inner)
         card = self._card()
         grid = QGridLayout()
         self.device_fields: Dict[str, QLabel] = {}
@@ -241,16 +314,18 @@ class AcquisitionWizard(QDialog):
         card.layout().addLayout(grid)
         layout.addWidget(card)
         layout.addStretch()
-        return page
+        return self._wrap_in_scroll_area(inner)
 
     def _build_connector_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
+        inner = QWidget()
+        layout = QVBoxLayout(inner)
         card = self._card()
         self.connector_message = QLabel()
         self.connector_message.setWordWrap(True)
         self.connector_status = QLabel("")
         self.connector_status.setObjectName("muted")
+        self.connector_status.setWordWrap(True)
+        self.connector_status.setMaximumHeight(120)
         card.layout().addWidget(self.connector_message)
         card.layout().addWidget(self.connector_status)
 
@@ -260,21 +335,30 @@ class AcquisitionWizard(QDialog):
         self.connector_install_btn.clicked.connect(self._on_connector_install)
         self.connector_skip_btn = QPushButton("Skip")
         self.connector_skip_btn.clicked.connect(self._on_connector_skip)
+        self.connector_browse_btn = QPushButton("Browse APK...")
+        self.connector_browse_btn.clicked.connect(self._on_connector_browse_apk)
         self.connector_retry_btn = QPushButton("Retry")
         self.connector_retry_btn.clicked.connect(self._on_connector_retry)
         self.connector_retry_btn.hide()
-        self.connector_cancel_btn = QPushButton("Cancel")
+        self.connector_open_btn = QPushButton("Open on Phone")
+        self.connector_open_btn.clicked.connect(self._on_connector_open_on_phone)
+        self.connector_permissions_btn = QPushButton("Check Permissions")
+        self.connector_permissions_btn.clicked.connect(self._refresh_connector_permission_status)
+        self.connector_cancel_btn = QPushButton("Close")
         self.connector_cancel_btn.clicked.connect(self.reject)
         self.connector_cancel_btn.hide()
         actions.addWidget(self.connector_install_btn)
+        actions.addWidget(self.connector_browse_btn)
         actions.addWidget(self.connector_skip_btn)
+        actions.addWidget(self.connector_open_btn)
+        actions.addWidget(self.connector_permissions_btn)
         actions.addWidget(self.connector_retry_btn)
         actions.addWidget(self.connector_cancel_btn)
         actions.addStretch()
         card.layout().addLayout(actions)
         layout.addWidget(card)
         layout.addStretch()
-        return page
+        return self._wrap_in_scroll_area(inner)
 
     def _load_connector_page(self) -> None:
         self._hide_connector_timeout_actions()
@@ -283,24 +367,28 @@ class AcquisitionWizard(QDialog):
         if self.manager.connector_is_installed():
             self.connector_message.setText(
                 "The MFT-Pro Forensic Connector is already installed on this device.\n\n"
-                "It will be used during acquisition to collect additional Android artifacts."
+                "Open it on the phone and tap Grant Permissions before acquisition collects "
+                "contacts, SMS, call logs, and media."
             )
-            self.connector_status.setText("Status: installed")
             self.connector_choice = "installed"
             self.connector_install_btn.setEnabled(False)
             self.connector_skip_btn.setEnabled(False)
+            self.connector_open_btn.setEnabled(True)
+            self.connector_permissions_btn.setEnabled(True)
             self.next_btn.setEnabled(True)
+            self._refresh_connector_permission_status()
             return
 
         if not apk_status.get("available"):
             self.connector_message.setText(
-                "The MFT-Pro Forensic Connector APK is not bundled with this installation.\n\n"
+                "The connector APK file was not found in this installation.\n\n"
                 f"{apk_status.get('message', '')}\n\n"
-                "You can continue acquisition without the connector."
+                "Click Browse APK to select a built connector APK, or Skip to continue without it."
             )
-            self.connector_status.setText("Status: APK not available")
+            self.connector_status.setText("Status: APK not found — browse or skip")
             self.connector_choice = None
             self.connector_install_btn.setEnabled(False)
+            self.connector_browse_btn.setEnabled(True)
             self.connector_skip_btn.setEnabled(True)
             self.next_btn.setEnabled(False)
             return
@@ -308,19 +396,64 @@ class AcquisitionWizard(QDialog):
         self.connector_message.setText(
             "The MFT-Pro Forensic Connector can collect additional Android artifacts "
             "that are not available through standard ADB acquisition.\n\n"
+            "After install, the connector opens on your phone — tap Grant Permissions "
+            "and allow each prompt (Contacts, SMS, Call logs, Photos, etc.).\n\n"
             "Do you want to install the temporary MFT-Pro Connector on this device?"
         )
-        self.connector_status.setText("Status: APK ready")
+        self.connector_status.setText(f"Status: APK ready — {apk_status.get('path', '')}")
         self.connector_choice = None
         self.connector_install_btn.setEnabled(True)
+        self.connector_browse_btn.setEnabled(True)
         self.connector_skip_btn.setEnabled(True)
+        self.connector_open_btn.setEnabled(False)
+        self.connector_permissions_btn.setEnabled(False)
         self.next_btn.setEnabled(False)
+
+    def _on_connector_open_on_phone(self) -> None:
+        result = self.manager.launch_connector_app()
+        if result.get("status") == "error":
+            self.connector_status.setText(f"Could not open connector on phone: {result.get('error', 'unknown')}")
+        else:
+            self.connector_status.setText(
+                "Connector opened on phone. Tap Grant Permissions and allow each prompt."
+            )
+
+    def _refresh_connector_permission_status(self) -> None:
+        if not self.manager.connector_is_installed():
+            self.connector_status.setText("Connector is not installed on the device.")
+            return
+        permission_result = self.manager.check_connector_permissions()
+        status_line = format_connector_permission_status(permission_result)
+        if permission_result.get("all_granted"):
+            self.connector_status.setText(status_line)
+        else:
+            self.connector_status.setText(
+                f"{status_line}\nUse Open on Phone if no permission prompts appear."
+            )
+
+    def _on_connector_browse_apk(self) -> None:
+        from core.connector.apk_resolver import save_connector_apk_path, set_session_connector_apk_path
+
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select MFT-Pro Connector APK",
+            "",
+            "Android APK (*.apk)",
+        )
+        if not path:
+            return
+        set_session_connector_apk_path(path)
+        save_connector_apk_path(path)
+        self._load_connector_page()
 
     def _hide_connector_timeout_actions(self) -> None:
         self.connector_retry_btn.hide()
         self.connector_cancel_btn.hide()
         self.connector_install_btn.show()
+        self.connector_browse_btn.show()
         self.connector_skip_btn.show()
+        self.connector_open_btn.show()
+        self.connector_permissions_btn.show()
 
     def _show_connector_timeout_actions(self) -> None:
         self.connector_install_btn.hide()
@@ -396,10 +529,19 @@ class AcquisitionWizard(QDialog):
 
             if status in {"success", "already_installed"}:
                 version = result.get("version", "")
-                self.connector_status.setText(
+                base_status = (
                     f"Installed successfully{f' (v{version})' if version else ''}{timing_note}."
                 )
                 self.connector_choice = "install"
+                self.connector_open_btn.setEnabled(True)
+                self.connector_permissions_btn.setEnabled(True)
+                self.manager.launch_connector_app()
+                permission_result = self.manager.check_connector_permissions()
+                permission_line = format_connector_permission_status(permission_result)
+                self.connector_status.setText(
+                    f"{base_status}\n{permission_line}\n"
+                    "On the phone: tap Grant Permissions and allow each prompt."
+                )
             else:
                 error = result.get("error", "Installation failed")
                 self.connector_status.setText(f"Install failed: {error}. You may skip to continue.")
@@ -422,21 +564,22 @@ class AcquisitionWizard(QDialog):
         self.next_btn.setEnabled(True)
 
     def _build_scan_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
+        inner = QWidget()
+        layout = QVBoxLayout(inner)
         card = self._card()
         self.scan_status = QLabel("Click Next to begin capability scan.")
+        self.scan_status.setWordWrap(True)
         self.scan_progress = QProgressBar()
         self.scan_progress.setRange(0, 0)
         card.layout().addWidget(self.scan_status)
         card.layout().addWidget(self.scan_progress)
         layout.addWidget(card)
         layout.addStretch()
-        return page
+        return self._wrap_in_scroll_area(inner)
 
     def _build_investigation_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
+        inner = QWidget()
+        layout = QVBoxLayout(inner)
         card = self._card()
         card.layout().addWidget(QLabel("Select investigation type:"))
         self.investigation_combo = QComboBox()
@@ -447,29 +590,23 @@ class AcquisitionWizard(QDialog):
         card.layout().addWidget(self.investigation_combo)
         layout.addWidget(card)
         layout.addStretch()
-        return page
+        return self._wrap_in_scroll_area(inner)
 
     def _build_apps_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
         inner = QWidget()
         self.apps_layout = QVBoxLayout(inner)
-        scroll.setWidget(inner)
-        layout.addWidget(scroll)
-        return page
+        return self._wrap_in_scroll_area(inner)
 
     def _build_review_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
+        inner = QWidget()
+        layout = QVBoxLayout(inner)
         card = self._card()
         self.review_label = QLabel()
         self.review_label.setWordWrap(True)
         card.layout().addWidget(self.review_label)
         layout.addWidget(card)
         layout.addStretch()
-        return page
+        return self._wrap_in_scroll_area(inner)
 
     def _build_progress_page(self) -> QWidget:
         page = QWidget()
@@ -477,9 +614,12 @@ class AcquisitionWizard(QDialog):
         card = self._card()
         self.acquire_progress = QProgressBar()
         self.acquire_status = QLabel("Waiting to start acquisition...")
+        self.acquire_status.setWordWrap(True)
+        self.acquire_status.setMaximumHeight(72)
         self.acquire_detail = QTextEdit()
         self.acquire_detail.setReadOnly(True)
-        self.acquire_detail.setMinimumHeight(200)
+        self.acquire_detail.setMinimumHeight(90)
+        self.acquire_detail.setMaximumHeight(140)
         card.layout().addWidget(self.acquire_status)
         card.layout().addWidget(self.acquire_progress)
         card.layout().addWidget(self.acquire_detail)
@@ -707,13 +847,14 @@ class AcquisitionWizard(QDialog):
     def _complete_acquisition_on_main_thread(self, result: Dict[str, Any]) -> None:
         queue = getattr(self, "_telemetry_queue", None)
         if queue is not None:
-            queue.push_progress(94, "Preparing completion summary…")
+            queue.push_progress(100, "Acquisition complete")
         try:
-            current = int(self.acquire_progress.value())
-            self.acquire_progress.setValue(max(current, 94))
+            self.acquire_progress.setValue(100)
         except (TypeError, AttributeError, ValueError):
             pass
-        self.acquire_status.setText("Acquisition complete — finalizing…")
+        self.acquire_status.setText("Acquisition complete")
+
+        show_acquisition_success(self, result)
 
         if self.manager.should_prompt_connector_uninstall():
             choice = prompt_connector_uninstall(self)
@@ -797,3 +938,5 @@ class AcquisitionWizard(QDialog):
         idx = self.stack.currentIndex()
         self.step_label.setText(f"Step {idx + 1} of {len(titles)} — {titles[idx]}")
         self.back_btn.setEnabled(idx > 0 and idx < 7)
+        self.cancel_btn.setEnabled(True)
+        self.cancel_btn.setVisible(True)

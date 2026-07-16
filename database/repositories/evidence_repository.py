@@ -159,6 +159,7 @@ class EvidenceRepository:
         bookmark_flag: Optional[bool] = None,
         deleted_flag: Optional[bool] = None,
         recovered_flag: Optional[bool] = None,
+        deleted_or_recovered: Optional[bool] = None,
         min_size: Optional[int] = None,
         max_size: Optional[int] = None,
         min_id: Optional[int] = None,
@@ -168,6 +169,7 @@ class EvidenceRepository:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         category_prefix: Optional[str] = None,
+        category_prefix_in: Optional[List[str]] = None,
         category_in: Optional[List[str]] = None,
         extension_in: Optional[List[str]] = None,
         path_contains: Optional[str] = None,
@@ -203,6 +205,9 @@ class EvidenceRepository:
             if flag_value is not None:
                 clauses.append(f"{column} = ?")
                 params.append(self._as_bool_int(flag_value))
+
+        if deleted_or_recovered:
+            clauses.append("(deleted_flag = 1 OR recovered_flag = 1)")
 
         if min_size is not None:
             clauses.append("size >= ?")
@@ -240,6 +245,11 @@ class EvidenceRepository:
         if category_prefix:
             clauses.append("category LIKE ?")
             params.append(f"{category_prefix}%")
+
+        if category_prefix_in:
+            prefix_clauses = ["category LIKE ?" for _ in category_prefix_in]
+            clauses.append(f"({' OR '.join(prefix_clauses)})")
+            params.extend(f"{prefix}%" for prefix in category_prefix_in)
 
         if category_in:
             placeholders = ", ".join("?" for _ in category_in)
@@ -447,6 +457,7 @@ class EvidenceRepository:
         bookmark_flag: Optional[bool] = None,
         deleted_flag: Optional[bool] = None,
         recovered_flag: Optional[bool] = None,
+        deleted_or_recovered: Optional[bool] = None,
         min_size: Optional[int] = None,
         max_size: Optional[int] = None,
         min_id: Optional[int] = None,
@@ -456,6 +467,7 @@ class EvidenceRepository:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         category_prefix: Optional[str] = None,
+        category_prefix_in: Optional[List[str]] = None,
         category_in: Optional[List[str]] = None,
         extension_in: Optional[List[str]] = None,
         path_contains: Optional[str] = None,
@@ -501,6 +513,7 @@ class EvidenceRepository:
             date_from=date_from,
             date_to=date_to,
             category_prefix=category_prefix,
+            category_prefix_in=category_prefix_in,
             category_in=category_in,
             extension_in=extension_in,
             path_contains=path_contains,
@@ -618,6 +631,7 @@ class EvidenceRepository:
         bookmark_flag: Optional[bool] = None,
         deleted_flag: Optional[bool] = None,
         recovered_flag: Optional[bool] = None,
+        deleted_or_recovered: Optional[bool] = None,
         min_size: Optional[int] = None,
         max_size: Optional[int] = None,
         min_id: Optional[int] = None,
@@ -627,6 +641,7 @@ class EvidenceRepository:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         category_prefix: Optional[str] = None,
+        category_prefix_in: Optional[List[str]] = None,
         category_in: Optional[List[str]] = None,
         extension_in: Optional[List[str]] = None,
         path_contains: Optional[str] = None,
@@ -662,6 +677,7 @@ class EvidenceRepository:
             date_from=date_from,
             date_to=date_to,
             category_prefix=category_prefix,
+            category_prefix_in=category_prefix_in,
             category_in=category_in,
             extension_in=extension_in,
             path_contains=path_contains,

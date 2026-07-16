@@ -1,32 +1,97 @@
-"""Collects the device contacts list."""
+"""Collects device contacts and SMS/MMS from the Android content providers."""
 
 from __future__ import annotations
 
-from typing import Any, Dict
+import json
+from typing import Any, Dict, List
 
 from core.acquisition.base import BaseCollector
+from core.device.adb_content_parser import parse_content_query_rows
 
 
 class ContactsCollector(BaseCollector):
-    """Queries the contacts content provider via adb."""
+    """Queries contacts and SMS via ``adb shell content query``."""
 
     name = "contacts"
     label = "Contacts"
 
+    _CONTACT_URIS = (
+        ("content://com.android.contacts/contacts", "contacts_provider.txt"),
+        ("content://com.android.contacts/data/phones", "contacts_phones.txt"),
+        ("content://contacts/phones/", "contacts.txt"),
+    )
+
+    _SMS_URIS = (
+        ("content://sms/", "sms_all.txt"),
+        ("content://sms/inbox", "sms_inbox.txt"),
+        ("content://sms/sent", "sms_sent.txt"),
+    )
+
     def collect(self) -> Dict[str, Any]:
-        output_path = self._ensure_dir(self.ctx.evidence_root / "contacts") / "contacts.txt"
+        contacts_dir = self._ensure_dir(self.ctx.evidence_root / "contacts")
+        sms_dir = self._ensure_dir(self.ctx.evidence_root / "sms")
+        errors: List[str] = []
+
         try:
             self.ctx.diagnostic("INFO", "Contacts: query START")
-            contacts = self.ctx.run_adb(["shell", "content", "query", "--uri", "content://contacts/phones/"])
-            self._write_text(output_path, contacts or "", "Contacts", "contacts", "content://contacts/phones/")
-            self.ctx.write_log("extract_contacts", "success")
-            self.ctx.log("SUCCESS", f"Contacts saved to {output_path}")
-            return {"status": "success", "path": str(output_path), "logs": [self.ctx.log("INFO", "Extracting contacts")]}
+            all_contact_rows: List[Dict[str, str]] = []
+            for uri, filename in self._CONTACT_URIS:
+                try:
+                    output = self.ctx.run_adb(["shell", "content", "query", "--uri", uri])
+                    text = output or ""
+                    self._write_text(contacts_dir / filename, text, "Contacts", "contacts", uri)
+                    all_contact_rows.extend(parse_content_query_rows(text))
+                except Exception as exc:
+                    errors.append(f"contacts {uri}: {exc}")
+
+            contacts_json = contacts_dir / "contacts.json"
+            contacts_json.write_text(
+                json.dumps({"contacts": all_contact_rows, "count": len(all_contact_rows)}, indent=2),
+                encoding="utf-8",
+            )
+            self._append_evidence_index_entry(
+                contacts_json, "Contacts", "contacts", "contacts.json", source_path="content://contacts"
+            )
+
+            all_sms_rows: List[Dict[str, str]] = []
+            for uri, filename in self._SMS_URIS:
+                try:
+                    output = self.ctx.run_adb(["shell", "content", "query", "--uri", uri])
+                    text = output or ""
+                    self._write_text(sms_dir / filename, text, "SMS", "sms", uri)
+                    all_sms_rows.extend(parse_content_query_rows(text))
+                except Exception as exc:
+                    errors.append(f"sms {uri}: {exc}")
+
+            messages_json = sms_dir / "messages.json"
+            messages_json.write_text(
+                json.dumps({"messages": all_sms_rows, "count": len(all_sms_rows)}, indent=2),
+                encoding="utf-8",
+            )
+            self._append_evidence_index_entry(
+                messages_json, "SMS", "sms", "messages.json", source_path="content://sms"
+            )
+
+            status = "success" if all_contact_rows or all_sms_rows else "partial"
+            self.ctx.write_log("extract_contacts", status)
+            self.ctx.log(
+                "SUCCESS" if status == "success" else "INFO",
+                f"Contacts: {len(all_contact_rows)} contact row(s), {len(all_sms_rows)} message row(s)",
+            )
+            return {
+                "status": status,
+                "path": str(contacts_dir),
+                "contacts_count": len(all_contact_rows),
+                "messages_count": len(all_sms_rows),
+                "errors": errors,
+                "logs": [self.ctx.log("INFO", "Extracting contacts and SMS messages")],
+            }
         except Exception as exc:
-            self.ctx.log("ERROR", f"Contacts extraction failed: {exc}")
+            self.ctx.log("ERROR", f"Contacts/SMS extraction failed: {exc}")
             return {
                 "status": "error",
-                "path": str(output_path),
+                "path": str(contacts_dir),
                 "error": str(exc),
-                "logs": [self.ctx.log("ERROR", f"Contacts extraction failed: {exc}")],
+                "errors": errors,
+                "logs": [self.ctx.log("ERROR", f"Contacts/SMS extraction failed: {exc}")],
             }

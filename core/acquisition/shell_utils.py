@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from core.utils.exceptions import ADBCommandError, ADBError, ADBTimeoutError
+
+#: Cap path listings so large media trees cannot stall acquisition.
+COLLECTION_FIND_MAX_FILES = 5000
+#: Messaging media folders store files directly under the leaf directory.
+FLAT_MEDIA_FOLDER_PREFIXES = (
+    "Telegram ",
+    "WhatsApp ",
+    "Instagram ",
+    "Signal ",
+    "Messenger ",
+)
 
 #: Standard failure reasons recorded in acquisition diagnostics.
 FAILURE_MISSING = "Missing"
@@ -31,9 +43,44 @@ def quote_shell_path(path: str) -> str:
     return "'" + str(path).replace("'", "'\\''") + "'"
 
 
-def shell_find_command(path: str, *, file_type: str = "f") -> str:
-    """Build a ``find`` command with a safely quoted starting path."""
-    return f"find {quote_shell_path(path)} -type {file_type} 2>/dev/null"
+def shell_find_command(
+    path: str,
+    *,
+    file_type: str = "f",
+    max_depth: Optional[int] = None,
+    max_files: Optional[int] = None,
+) -> str:
+    """Build a bounded ``find`` command with a safely quoted starting path."""
+    quoted = quote_shell_path(path)
+    parts = [f"find {quoted}"]
+    if max_depth is not None and max_depth > 0:
+        parts.append(f"-maxdepth {int(max_depth)}")
+    parts.append(f"-type {file_type} 2>/dev/null")
+    command = " ".join(parts)
+    if max_files is not None and max_files > 0:
+        return f"{command} | head -n {int(max_files)}"
+    return command
+
+
+def shell_count_files_command(path: str, *, max_depth: Optional[int] = None) -> str:
+    """Return a shell pipeline that counts files without transferring paths."""
+    return f"{shell_find_command(path, max_depth=max_depth)} | wc -l"
+
+
+def discovery_find_limits(path: str) -> Tuple[Optional[int], Optional[int]]:
+    """Return ``(max_depth, max_files)`` tuned for pre-acquisition discovery."""
+    leaf = Path((path or "").rstrip("/")).name
+    if any(leaf.startswith(prefix) for prefix in FLAT_MEDIA_FOLDER_PREFIXES):
+        return 1, None
+    if leaf in {"Download", "Documents", "DCIM", "Pictures", "Movies", "Music"}:
+        return 2, None
+    return None, None
+
+
+def collection_find_limits(path: str) -> Tuple[Optional[int], int]:
+    """Return ``(max_depth, max_files)`` tuned for collector file listing."""
+    max_depth, _ = discovery_find_limits(path)
+    return max_depth, COLLECTION_FIND_MAX_FILES
 
 
 def shell_path_exists_command(path: str) -> str:
@@ -104,12 +151,38 @@ def run_shell_path_exists(run_adb: Callable[..., str], path: str, timeout: int) 
         return False
 
 
+def run_shell_count_files(
+    run_adb: Callable[..., str],
+    path: str,
+    timeout: int,
+    *,
+    max_depth: Optional[int] = None,
+) -> Tuple[int, Optional[str]]:
+    """Count files under ``path`` without loading every filename into Python."""
+    if is_sandbox_path(path):
+        return 0, FAILURE_SANDBOX_RESTRICTED
+
+    if not run_shell_path_exists(run_adb, path, timeout):
+        return 0, FAILURE_MISSING
+
+    try:
+        output = run_adb(["shell", shell_count_files_command(path, max_depth=max_depth)], timeout=timeout) or ""
+        count = int((output.strip().split() or ["0"])[0])
+        return max(count, 0), None
+    except ValueError:
+        return 0, None
+    except Exception as exc:
+        return 0, classify_adb_failure(exc, path)
+
+
 def run_shell_find_files(
     run_adb: Callable[..., str],
     path: str,
     timeout: int,
     *,
     allow_sandbox_access: bool = False,
+    max_depth: Optional[int] = None,
+    max_files: Optional[int] = None,
 ) -> Tuple[List[str], Optional[str]]:
     """List files under ``path``; return ``(files, failure_reason)``."""
     if is_sandbox_path(path) and not allow_sandbox_access:
@@ -118,8 +191,16 @@ def run_shell_find_files(
     if not run_shell_path_exists(run_adb, path, timeout):
         return [], FAILURE_MISSING
 
+    depth = max_depth
+    cap = max_files
+    if depth is None and cap is None:
+        depth, cap = collection_find_limits(path)
+
     try:
-        output = run_adb(["shell", shell_find_command(path)], timeout=timeout) or ""
+        output = run_adb(
+            ["shell", shell_find_command(path, max_depth=depth, max_files=cap)],
+            timeout=timeout,
+        ) or ""
         files = [line.strip() for line in output.splitlines() if line.strip()]
         return files, None
     except Exception as exc:

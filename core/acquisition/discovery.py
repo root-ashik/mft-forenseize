@@ -15,13 +15,10 @@ from core.acquisition.path_probe import PathProbeCache
 from core.acquisition.scheduler import MESSAGING_STAGE_NAMES
 
 from core.acquisition.shell_utils import (
-
     classify_adb_failure,
-
+    discovery_find_limits,
     log_level_for_failure,
-
-    run_shell_find_files,
-
+    run_shell_count_files,
 )
 
 from core.android.storage_profiles import dedupe_paths
@@ -148,21 +145,32 @@ def discover_storage_root(
 
 
 
-def _list_remote_files(ctx: "CollectorContext", root_path: str) -> List[str]:
+def _inventory_remote_root(ctx: "CollectorContext", root_path: str) -> tuple[int, int]:
+    """Estimate file count and bytes for one root without caching full path lists."""
+    probe = getattr(ctx, "path_probe", None)
+    if probe is not None and not probe.exists(root_path):
+        ctx.diagnostic("INFO", f"DISCOVERY SKIP missing: {root_path}")
+        return 0, 0
 
-    ctx.diagnostic("INFO", f"DISCOVERY LIST START timeout={ctx.discovery_timeout}s: {root_path}")
-
-    files, failure_reason = run_shell_find_files(ctx.run_adb, root_path, ctx.discovery_timeout)
-
+    max_depth, _ = discovery_find_limits(root_path)
+    ctx.diagnostic("INFO", f"DISCOVERY INVENTORY START timeout={ctx.discovery_timeout}s: {root_path}")
+    file_count, failure_reason = run_shell_count_files(
+        ctx.run_adb,
+        root_path,
+        ctx.discovery_timeout,
+        max_depth=max_depth,
+    )
     if failure_reason:
-
         level = log_level_for_failure(failure_reason)
+        ctx.diagnostic(level, f"DISCOVERY COUNT FAILED: {root_path} :: {failure_reason}")
+        file_count = 0
 
-        ctx.diagnostic(level, f"DISCOVERY LIST FAILED: {root_path} :: {failure_reason}")
-
-    ctx.diagnostic("INFO", f"DISCOVERY LIST END: {root_path} files={len(files)}")
-
-    return files
+    estimated_size_bytes = _estimate_remote_size_bytes(ctx, root_path)
+    ctx.diagnostic(
+        "INFO",
+        f"DISCOVERY INVENTORY END: {root_path} files={file_count} size={estimated_size_bytes}",
+    )
+    return file_count, estimated_size_bytes
 
 
 
@@ -302,6 +310,13 @@ def run_discovery_pass(
 
             progress_callback(stage_name, message, index / total_stages)
 
+        try:
+            from core.acquisition.collector_trace import collector_trace
+
+            collector_trace.touch_activity(message=message)
+        except Exception:
+            pass
+
 
 
         roots = _dedupe_collector_roots(ctx, list(collector.get_remote_roots()))
@@ -315,32 +330,22 @@ def run_discovery_pass(
 
 
         file_count = 0
-
         estimated_size_bytes = 0
+        root_total = max(len(roots), 1)
 
-        for root in roots:
+        for root_index, root in enumerate(roots):
+            if progress_callback:
+                stage_fraction = (index + ((root_index + 0.25) / root_total)) / total_stages
+                root_label = root.rstrip("/").split("/")[-1] or root
+                progress_callback(stage_name, f"{message}: {root_label}", stage_fraction)
 
-            files = ctx.discovered_files.get(root)
+            count_delta, size_delta = _inventory_remote_root(ctx, root)
+            file_count += count_delta
+            estimated_size_bytes += size_delta
 
-            if files is None:
-
-                probe = getattr(ctx, "path_probe", None)
-
-                if probe is not None and not probe.exists(root):
-
-                    ctx.discovered_files[root] = []
-
-                    files = []
-
-                else:
-
-                    files = _list_remote_files(ctx, root)
-
-                    ctx.discovered_files[root] = files
-
-            file_count += len(files)
-
-            estimated_size_bytes += _estimate_remote_size_bytes(ctx, root)
+            if progress_callback:
+                stage_fraction = (index + ((root_index + 1) / root_total)) / total_stages
+                progress_callback(stage_name, message, stage_fraction)
 
 
 

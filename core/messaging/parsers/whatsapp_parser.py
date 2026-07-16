@@ -38,8 +38,9 @@ from core.messaging.parsers.whatsapp_db_reader import (
     normalize_timestamp,
     validate_whatsapp_database,
 )
+from core.messaging.media_file_resolver import MediaFileResolver
 from core.messaging.parsers.whatsapp_wal_merge import prepare_wal_merged_database
-from core.messaging.whatsapp_config import DATABASE_FILENAMES, KNOWN_DATABASE_NAMES, iter_active_packages
+from core.messaging.whatsapp_config import DATABASE_FILENAMES, iter_active_packages
 from core.messaging.whatsapp_backup_decrypt import (
     decrypt_whatsapp_backup,
     decrypted_output_path,
@@ -58,42 +59,67 @@ class WhatsAppParser(MessagingParser):
     def discover(self, context: ParserContext) -> List[ParserSource]:
         evidence_root = Path(context.evidence_root)
         sources: List[ParserSource] = []
-        search_roots = [
-            evidence_root / "whatsapp_databases",
-            evidence_root / "whatsapp_databases" / "decrypted",
-            evidence_root / "whatsapp_chats",
-            evidence_root / "whatsapp_media",
-            evidence_root,
-        ]
         seen: Set[str] = set()
+
+        def _add_db(candidate: Path, *, encrypted: bool = False) -> None:
+            resolved = str(candidate.resolve())
+            if resolved in seen or not candidate.is_file():
+                return
+            if not encrypted and candidate.name != "msgstore.db":
+                return
+            seen.add(resolved)
+            if encrypted:
+                sources.append(
+                    ParserSource(
+                        path=resolved,
+                        description=f"Encrypted WhatsApp database ({candidate.name})",
+                        metadata={"encrypted": True, "package": "com.whatsapp"},
+                    )
+                )
+                return
+            sources.append(
+                ParserSource(
+                    path=resolved,
+                    description=f"WhatsApp database ({candidate.name})",
+                    metadata={"package": "com.whatsapp", "filename": candidate.name},
+                )
+            )
+
+        preferred = (
+            evidence_root
+            / "whatsapp_databases"
+            / "decrypted"
+            / "whatsapp_databases"
+            / "com.whatsapp"
+            / "backup_directory"
+            / "msgstore.db",
+            evidence_root
+            / "whatsapp_databases"
+            / "decrypted"
+            / "whatsapp_documents"
+            / "com.whatsapp"
+            / "backup_directory"
+            / "msgstore.db",
+            evidence_root / "whatsapp_databases" / "msgstore.db",
+            evidence_root / "whatsapp_chats" / "msgstore.db",
+        )
+        for candidate in preferred:
+            _add_db(candidate)
+
+        search_roots = (
+            evidence_root / "whatsapp_databases" / "decrypted",
+            evidence_root / "whatsapp_databases",
+            evidence_root / "whatsapp_chats",
+        )
         for root in search_roots:
             if not root.exists():
                 continue
-            for pattern in ("*.db", "*.sqlite", "*.sqlite3", "*.crypt14", "*.crypt15", "msgstore.db.crypt*"):
+            for candidate in root.rglob("msgstore.db"):
+                _add_db(candidate)
+            for pattern in ("msgstore.db.crypt14", "msgstore.db.crypt15", "msgstore.db.crypt12"):
                 for candidate in root.rglob(pattern):
-                    resolved = str(candidate.resolve())
-                    if resolved in seen:
-                        continue
-                    if candidate.name not in DATABASE_FILENAMES and candidate.name not in KNOWN_DATABASE_NAMES:
-                        continue
-                    if candidate.name.endswith((".crypt14", ".crypt15")) or "crypt" in candidate.name.lower():
-                        sources.append(
-                            ParserSource(
-                                path=resolved,
-                                description=f"Encrypted WhatsApp database ({candidate.name})",
-                                metadata={"encrypted": True, "package": "com.whatsapp"},
-                            )
-                        )
-                        seen.add(resolved)
-                        continue
-                    sources.append(
-                        ParserSource(
-                            path=resolved,
-                            description=f"WhatsApp database ({candidate.name})",
-                            metadata={"package": "com.whatsapp", "filename": candidate.name},
-                        )
-                    )
-                    seen.add(resolved)
+                    if candidate.name in DATABASE_FILENAMES:
+                        _add_db(candidate, encrypted=True)
         return sources
 
     def validate(self, context: ParserContext, source: ParserSource) -> bool:
@@ -143,6 +169,9 @@ class WhatsAppParser(MessagingParser):
         parsed = ParsedMessagingData(warnings=list(validation.warnings))
         evidence_root = Path(context.evidence_root)
         seen_message_ids: Set[int] = set()
+        media_resolver = MediaFileResolver(evidence_root)
+        media_resolver.load()
+        progress = context.progress_callback
 
         with WhatsAppDatabaseReader(parse_path) as reader:
             parsed.warnings.extend(reader.warnings)
@@ -152,7 +181,17 @@ class WhatsAppParser(MessagingParser):
                 parsed.warnings.append(f"Chat list query failed, using message fallback: {exc}")
                 chats = reader._chats_from_messages()
 
-            for chat in chats:
+            total_chats = len(chats)
+            for chat_index, chat in enumerate(chats):
+                if progress is not None and (
+                    chat_index == 0 or chat_index == total_chats - 1 or chat_index % 10 == 0
+                ):
+                    label = chat.subject or chat.jid
+                    progress(
+                        72 + int(12 * chat_index / max(1, total_chats)),
+                        "Parsing WhatsApp chats",
+                        f"Chat {chat_index + 1:,} of {total_chats:,}: {label}",
+                    )
                 try:
                     parsed_conversation, chat_timeline = self._parse_chat(
                         context,
@@ -161,6 +200,7 @@ class WhatsAppParser(MessagingParser):
                         chat,
                         evidence_root,
                         parsed.warnings,
+                        media_resolver=media_resolver,
                     )
                     parsed.conversations.append(parsed_conversation)
                     parsed.timeline_events.extend(chat_timeline)
@@ -186,6 +226,7 @@ class WhatsAppParser(MessagingParser):
             evidence_root,
             seen_message_ids,
             parsed.warnings,
+            media_resolver=media_resolver,
         )
         if wal_messages:
             self._merge_recovered_messages(parsed, wal_messages, parsed.warnings)
@@ -200,6 +241,8 @@ class WhatsAppParser(MessagingParser):
         chat: WhatsAppChatRow,
         evidence_root: Path,
         warnings: List[str],
+        *,
+        media_resolver: Optional[MediaFileResolver] = None,
     ) -> tuple[ParsedConversation, List[ParsedTimelineEvent]]:
         conversation_type = self._resolve_conversation_type(chat)
         conversation = Conversation(
@@ -291,6 +334,7 @@ class WhatsAppParser(MessagingParser):
                     evidence_root,
                     seen_profiles,
                     participants,
+                    media_resolver=media_resolver,
                 )
                 messages.append(message)
                 timeline_events.extend(message_timeline)
@@ -315,6 +359,7 @@ class WhatsAppParser(MessagingParser):
         participants: List[Participant],
         *,
         recovered: bool = False,
+        media_resolver: Optional[MediaFileResolver] = None,
     ) -> tuple[Message, List[ParsedTimelineEvent]]:
         timeline_events: List[ParsedTimelineEvent] = []
         sender_profile = self._resolve_sender_profile(reader, row, chat)
@@ -354,7 +399,7 @@ class WhatsAppParser(MessagingParser):
         external_id = f"wa-msg-{row.message_id}"
         reply_external_id = reader.quote_external_id(row.quote_row_id)
 
-        attachments = self._map_attachments(row, evidence_root)
+        attachments = self._map_attachments(row, evidence_root, media_resolver=media_resolver)
         location = self._map_location(row)
         if location:
             message_type = MESSAGE_TYPE_LOCATION
@@ -577,6 +622,8 @@ class WhatsAppParser(MessagingParser):
         evidence_root: Path,
         seen_message_ids: Set[int],
         warnings: List[str],
+        *,
+        media_resolver: Optional[MediaFileResolver] = None,
     ) -> Dict[str, List[tuple[Message, List[ParsedTimelineEvent]]]]:
         merged_path, cleanup = prepare_wal_merged_database(parse_path)
         if merged_path == Path(parse_path):
@@ -609,6 +656,7 @@ class WhatsAppParser(MessagingParser):
                                     seen_profiles,
                                     participants,
                                     recovered=True,
+                                    media_resolver=media_resolver,
                                 )
                             )
                         except Exception as exc:
@@ -667,7 +715,12 @@ class WhatsAppParser(MessagingParser):
         )
 
     @staticmethod
-    def _map_attachments(row: WhatsAppMessageRow, evidence_root: Path) -> List[Attachment]:
+    def _map_attachments(
+        row: WhatsAppMessageRow,
+        evidence_root: Path,
+        *,
+        media_resolver: Optional[MediaFileResolver] = None,
+    ) -> List[Attachment]:
         media_labels = {
             1: "image.jpg",
             2: "voice_note.opus",
@@ -697,7 +750,11 @@ class WhatsAppParser(MessagingParser):
                 mime_type=row.media_mime_type,
                 size=row.media_size,
                 thumbnail=row.thumb_image,
-                source_path=WhatsAppParser._resolve_media_source_path(evidence_root, row.media_name or filename),
+                source_path=WhatsAppParser._resolve_media_source_path(
+                    evidence_root,
+                    row.media_name or filename,
+                    media_resolver=media_resolver,
+                ),
                 metadata={
                     "media_wa_type": row.media_wa_type,
                     "caption": row.media_caption,
@@ -741,7 +798,16 @@ class WhatsAppParser(MessagingParser):
         )
 
     @staticmethod
-    def _resolve_media_source_path(evidence_root: Path, media_name: str) -> Optional[str]:
+    def _resolve_media_source_path(
+        evidence_root: Path,
+        media_name: str,
+        *,
+        media_resolver: Optional[MediaFileResolver] = None,
+    ) -> Optional[str]:
+        if media_resolver is not None:
+            resolved = media_resolver.resolve(media_name)
+            if resolved is not None:
+                return str(resolved)
         filename = Path(media_name).name
         search_dirs = (
             "whatsapp_images",
@@ -754,6 +820,4 @@ class WhatsAppParser(MessagingParser):
             candidate = evidence_root / folder / filename
             if candidate.exists():
                 return str(candidate)
-        for candidate in evidence_root.rglob(filename):
-            return str(candidate)
         return None

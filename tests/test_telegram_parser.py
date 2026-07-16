@@ -450,6 +450,17 @@ class TelegramParserTests(unittest.TestCase):
         self.assertIn("tg-1001", uids)
         self.assertGreater(sum(len(item.messages) for item in parsed.conversations), 0)
 
+    def test_call_log_is_stored_as_call_messages(self) -> None:
+        self._prepare_db()
+        self.engine.execute_parser("telegram", self._context(), publish_timeline=False)
+        calls = [
+            message
+            for message in self.message_repository.filter(case_number=self.case_number, device_uid=self.device_uid)
+            if message.get("message_type") == "call"
+        ]
+        self.assertGreaterEqual(len(calls), 1)
+        self.assertTrue(any("call" in (message.get("body") or "").lower() for message in calls))
+
     def test_large_conversation_performance(self) -> None:
         self._prepare_db(message_count=500)
         start = time.perf_counter()

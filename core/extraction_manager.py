@@ -113,6 +113,18 @@ class ExtractionManager:
         """Fast local check whether the bundled connector APK is present."""
         return self.connector_manager.check_apk()
 
+    def check_connector_permissions(self) -> Dict[str, Any]:
+        """Check whether the on-device connector has required runtime permissions."""
+        from core.connector.permissions import check_connector_permissions
+
+        return check_connector_permissions(self.engine.run_adb)
+
+    def launch_connector_app(self) -> Dict[str, Any]:
+        """Bring the connector companion app to the foreground on the phone."""
+        from core.connector.install_workflow import launch_connector_app
+
+        return launch_connector_app(self.engine.run_adb)
+
     def prepare_connector(self, investigator_choice: str) -> Dict[str, Any]:
         """Install or skip the forensic connector during device preparation."""
         return self.connector_manager.prepare_install(investigator_choice)
@@ -326,12 +338,25 @@ class ExtractionManager:
     def _log(self, level: str, message: str) -> str:
         entry = f"[{level}] {message}"
         self.logs.append(entry)
-        self._notify_log(entry)
+        if self._should_notify_ui_log(message):
+            self._notify_log(entry)
         return entry
 
+    @staticmethod
+    def _should_notify_ui_log(message: str) -> bool:
+        """Keep verbose ADB/discovery traces off the Qt event loop."""
+        if message.startswith(("ADB START", "ADB END", "ADB ERROR", "ADB TIMEOUT")):
+            return False
+        if message.startswith(("DISCOVERY INVENTORY START", "DISCOVERY INVENTORY END", "DISCOVERY SKIP")):
+            return False
+        return True
+
     def _diagnostic(self, level: str, message: str, emit_progress: bool = False, percent: Optional[int] = None) -> str:
-        entry = self._log(level, message)
+        entry = f"[{level}] {message}"
+        self.logs.append(entry)
         self._write_log(message, level.lower())
+        if self._should_notify_ui_log(message):
+            self._notify_log(entry)
         if emit_progress and percent is not None:
             self._emit_progress(percent, message)
         return entry
@@ -362,6 +387,17 @@ class ExtractionManager:
         needed.
         """
         self._write_json(self.device_root / "evidence_index.json", self.evidence_index)
+
+    def _acquisition_totals_from_index(self) -> Dict[str, int]:
+        """Fast totals from the in-memory index — avoids slow triple disk walks."""
+        evidence_files = len(self.evidence_index)
+        total_size = sum(int(item.get("size") or 0) for item in self.evidence_index)
+        return {
+            "files_acquired": evidence_files,
+            "folders_acquired": 0,
+            "evidence_files": evidence_files,
+            "total_size": total_size,
+        }
 
     # -- collector delegation ---------------------------------------------
 
@@ -522,18 +558,16 @@ class ExtractionManager:
 
         self._write_evidence_index()
         self._emit_progress(98, "Building acquisition summary…")
-        evidence_root = self.device_root / "evidence"
-        self._diagnostic("INFO", f"SUMMARY START: evidence_root={evidence_root}")
-        files_acquired = sum(1 for item in evidence_root.rglob("*") if item.is_file()) if evidence_root.exists() else 0
-        folders_acquired = sum(1 for item in evidence_root.rglob("*") if item.is_dir()) if evidence_root.exists() else 0
-        total_size = sum(item.stat().st_size for item in evidence_root.rglob("*") if item.is_file()) if evidence_root.exists() else 0
+        totals = self._acquisition_totals_from_index()
+        self._diagnostic("INFO", f"SUMMARY START: evidence_files={totals['evidence_files']}")
         manifest_result = engine_result.get("manifest", {})
+        diagnostics_report = engine_result.get("acquisition_diagnostics") or {}
         summary = {
             "profile": engine_result.get("profile", profile),
-            "files_acquired": files_acquired,
-            "folders_acquired": folders_acquired,
-            "evidence_files": len(self.evidence_index),
-            "total_size": total_size,
+            "files_acquired": totals["files_acquired"],
+            "folders_acquired": totals["folders_acquired"],
+            "evidence_files": totals["evidence_files"],
+            "total_size": totals["total_size"],
             "hashes_generated": manifest_result.get("entries", 0),
             "hash_count": len(self.evidence_index),
             "discovery": engine_result.get("discovery", {}),
@@ -549,15 +583,21 @@ class ExtractionManager:
             "files_skipped": engine_result.get("files_skipped", 0),
             "skip_log": engine_result.get("skip_log", []),
             "stage_results": engine_result.get("results", {}),
-            "acquisition_diagnostics": engine_result.get("acquisition_diagnostics", {}),
+            "acquisition_diagnostics_path": str(self.device_root / "acquisition_diagnostics.json")
+            if diagnostics_report
+            else None,
             "acquisition_run": engine_result.get("acquisition_run"),
             "chain_of_custody": engine_result.get("chain_of_custody", {}),
             "timeline": engine_result.get("timeline", {}),
             "connector": engine_result.get("connector", {}),
             **self.connector_manager.summary_fields(),
         }
+        self._emit_progress(99, "Writing acquisition summary…")
         self._write_json(self.device_root / "acquisition_summary.json", summary)
-        self._diagnostic("INFO", f"SUMMARY END: files={files_acquired} folders={folders_acquired} size={total_size}")
+        self._diagnostic(
+            "INFO",
+            f"SUMMARY END: files={totals['files_acquired']} size={totals['total_size']}",
+        )
 
         self._log("SUCCESS", "Extraction complete")
         self._write_log("Acquisition Completed", "completed")

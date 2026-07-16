@@ -13,12 +13,14 @@ from core.acquisition.shell_utils import (
     FAILURE_MISSING,
     FAILURE_PERMISSION_DENIED,
     FAILURE_SANDBOX_RESTRICTED,
+    discovery_find_limits,
     quote_shell_path,
+    run_shell_count_files,
     run_shell_find_files,
     shell_find_command,
 )
 from core.acquisition.whatsapp_collector import WhatsAppCollector
-from tests.adb_test_helpers import parse_shell_exists_path, parse_shell_find_root
+from tests.adb_test_helpers import is_shell_count_command, parse_shell_exists_path, parse_shell_find_root
 
 
 class ShellUtilsTests(unittest.TestCase):
@@ -31,6 +33,24 @@ class ShellUtilsTests(unittest.TestCase):
         cmd = shell_find_command("/storage/emulated/0/WhatsApp Video")
         self.assertIn("WhatsApp Video", cmd)
         self.assertIn("'/", cmd)
+
+    def test_discovery_find_limits_use_shallow_depth_for_media(self) -> None:
+        depth, _ = discovery_find_limits("/sdcard/Telegram/Telegram Video")
+        self.assertEqual(depth, 1)
+
+    def test_run_shell_count_files_returns_count(self) -> None:
+        adb = RobustADBMock(
+            existing_paths={"/storage/emulated/0/Telegram/Telegram Video"},
+            files_by_root={
+                "/storage/emulated/0/Telegram/Telegram Video": [
+                    "/storage/emulated/0/Telegram/Telegram Video/a.mp4",
+                    "/storage/emulated/0/Telegram/Telegram Video/b.mp4",
+                ]
+            },
+        )
+        count, reason = run_shell_count_files(adb.run_adb, "/storage/emulated/0/Telegram/Telegram Video", 5)
+        self.assertIsNone(reason)
+        self.assertEqual(count, 2)
 
 
 class RobustADBMock:
@@ -64,6 +84,9 @@ class RobustADBMock:
                 raise RuntimeError("permission denied")
             if root.startswith("/data/data/"):
                 raise RuntimeError("Permission denied")
+            args_text = args[1] if len(args) == 2 else " ".join(args[1:])
+            if is_shell_count_command(args):
+                return str(len(self.files_by_root.get(root, [])))
             return "\n".join(self.files_by_root.get(root, []))
 
         if args[0] == "shell" and len(args) == 2 and args[1].startswith("du -sk"):

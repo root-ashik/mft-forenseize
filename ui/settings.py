@@ -56,9 +56,20 @@ class SettingsView(QWidget):
         card_layout.addWidget(QCheckBox("Open last case on startup"))
         card_layout.addWidget(QCheckBox("Confirm before acquisition"))
         card_layout.addWidget(QCheckBox("Show custody event notifications"))
+        recover_btn = QPushButton("Recover Stuck UI")
+        recover_btn.setToolTip("Close frozen dialogs and re-enable buttons without restarting MFT-Pro")
+        recover_btn.clicked.connect(self._recover_stuck_ui)
+        card_layout.addWidget(recover_btn)
         layout.addWidget(card)
         layout.addStretch()
         return tab
+
+    def _recover_stuck_ui(self) -> None:
+        dashboard = self.parent()
+        while dashboard is not None and not hasattr(dashboard, "recover_stuck_ui"):
+            dashboard = dashboard.parent()
+        if dashboard is not None and hasattr(dashboard, "recover_stuck_ui"):
+            dashboard.recover_stuck_ui()
 
     def _adb_tab(self):
         tab = QWidget(self)

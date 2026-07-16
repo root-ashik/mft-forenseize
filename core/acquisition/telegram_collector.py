@@ -13,7 +13,13 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from core.acquisition.base import BaseCollector
-from core.messaging.telegram_config import TelegramArtifactTarget, artifact_targets, iter_active_packages
+from core.messaging.telegram_config import (
+    DATABASE_FILENAMES,
+    DATABASE_SIDECAR_SUFFIXES,
+    TelegramArtifactTarget,
+    artifact_targets,
+    iter_active_packages,
+)
 
 
 class TelegramCollector(BaseCollector):
@@ -24,7 +30,7 @@ class TelegramCollector(BaseCollector):
 
     def get_remote_roots(self) -> List[str]:
         roots: List[str] = []
-        for package in iter_active_packages():
+        for package in self._iter_installed_packages(iter_active_packages()):
             for target in artifact_targets(
                 self.ctx.storage_root,
                 package,
@@ -39,7 +45,7 @@ class TelegramCollector(BaseCollector):
         any_success = False
         inaccessible: List[str] = []
 
-        for package in iter_active_packages():
+        for package in self._iter_installed_packages(iter_active_packages()):
             package_result: Dict[str, Any] = {"package_name": package.package_name, "artifacts": {}}
             for target in artifact_targets(
                 self.ctx.storage_root,
@@ -58,6 +64,12 @@ class TelegramCollector(BaseCollector):
                         f"{target.label} unavailable at {', '.join(target.remote_paths)}"
                     )
             discovery["packages"][package.package_name] = package_result
+
+        for package in self._iter_installed_packages(iter_active_packages()):
+            db_result = self._collect_priority_databases(package.package_name)
+            discovery.setdefault("priority_databases", {})[package.package_name] = db_result
+            if db_result.get("status") == "success":
+                any_success = True
 
         summary_path = self._write_discovery_summary(discovery)
         status = "success" if any_success else "partial"
@@ -107,6 +119,58 @@ class TelegramCollector(BaseCollector):
         if errors:
             return {"status": "inaccessible", "evidence_subfolder": target.evidence_subfolder, "errors": errors}
         return {"status": "inaccessible", "evidence_subfolder": target.evidence_subfolder}
+
+    def _collect_priority_databases(self, package_name: str) -> Dict[str, Any]:
+        """Pull ``cache4.db`` and WAL/SHM sidecars from discovered account folders."""
+        pulled: List[str] = []
+        errors: List[str] = []
+        search_roots = [
+            f"/data/data/{package_name}/files",
+            f"/data/data/{package_name}/databases",
+            f"{self.ctx.storage_root.rstrip('/')}/Android/media/{package_name}/Telegram/Databases",
+            f"{self.ctx.storage_root.rstrip('/')}/Telegram/Databases",
+        ]
+
+        for root in search_roots:
+            try:
+                discovered = self._discover_remote_files(root)
+            except Exception as exc:
+                errors.append(f"{root}: {exc}")
+                continue
+            for remote_file in discovered:
+                remote_name = Path(remote_file).name
+                if remote_name not in DATABASE_FILENAMES and not any(
+                    remote_name.endswith(f"{base}{suffix}")
+                    for base in DATABASE_FILENAMES
+                    for suffix in DATABASE_SIDECAR_SUFFIXES
+                ):
+                    continue
+                local_dir = self._ensure_dir(
+                    self.ctx.evidence_root
+                    / "telegram_databases"
+                    / package_name
+                    / Path(remote_file).parent.name
+                )
+                local_file = local_dir / remote_name
+                try:
+                    before_count = len(self.ctx.evidence_index)
+                    self.ctx.run_adb(["pull", remote_file, str(local_file)], timeout=self.ctx.pull_timeout)
+                    if local_file.exists():
+                        self._append_evidence_index_entry(
+                            local_file,
+                            "Telegram Databases",
+                            "telegram_databases",
+                            f"{package_name}:{remote_file}",
+                            source_path=remote_file,
+                        )
+                        if len(self.ctx.evidence_index) > before_count:
+                            pulled.append(remote_file)
+                except Exception as exc:
+                    errors.append(f"{remote_file}: {exc}")
+
+        if pulled:
+            return {"status": "success", "files": pulled, "errors": errors}
+        return {"status": "inaccessible", "errors": errors}
 
     def _write_discovery_summary(self, discovery: Dict[str, Any]) -> Path:
         summary_path = self.ctx.evidence_root / "telegram_acquisition.json"

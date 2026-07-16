@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 from typing import Dict, List, Optional, Union
 
 from core.acquisition.discovery import discover_storage_root
@@ -46,6 +47,29 @@ PULL_TIMEOUT = DEFAULT_PULL_TIMEOUT
 # locations -> system PATH). May be None if no adb executable is found;
 # ADBManager re-attempts resolution lazily in that case.
 ADB_PATH = resolve_adb_path_or_none()
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Terminate an adb child and, on Windows, its entire process tree."""
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+    if sys.platform == "win32" and proc.pid:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+                **SUBPROCESS_TEXT_KWARGS,
+            )
+        except Exception:
+            pass
 
 
 class ADBManager:
@@ -90,28 +114,31 @@ class ADBManager:
         logger.debug("ADB START: %s", command_text)
 
         try:
-            result = subprocess.run(
+            proc = subprocess.Popen(
                 adb_command,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=effective_timeout,
                 **SUBPROCESS_TEXT_KWARGS,
             )
-        except subprocess.TimeoutExpired as exc:
-            logger.error("ADB TIMEOUT after %ss: %s", exc.timeout, command_text)
-            raise ADBTimeoutError(command_text, exc.timeout) from exc
+            try:
+                stdout, stderr = proc.communicate(timeout=effective_timeout)
+            except subprocess.TimeoutExpired as exc:
+                _kill_process_tree(proc)
+                logger.error("ADB TIMEOUT after %ss: %s", exc.timeout, command_text)
+                raise ADBTimeoutError(command_text, exc.timeout) from exc
         except OSError as exc:
             logger.error("ADB ERROR: %s :: %s", command_text, exc)
             raise ADBCommandError(command_text, stderr=str(exc)) from exc
 
-        if result.returncode != 0:
-            stderr = (result.stderr or "").strip()
-            logger.warning("ADB non-zero exit (%s): %s :: %s", result.returncode, command_text, stderr)
-            raise ADBCommandError(command_text, stderr=stderr, returncode=result.returncode)
+        if proc.returncode != 0:
+            stderr_text = (stderr or "").strip()
+            logger.warning("ADB non-zero exit (%s): %s :: %s", proc.returncode, command_text, stderr_text)
+            raise ADBCommandError(command_text, stderr=stderr_text, returncode=proc.returncode)
 
-        stdout = result.stdout.strip()
+        stdout_text = (stdout or "").strip()
         logger.debug("ADB SUCCESS: %s", command_text)
-        return stdout
+        return stdout_text
 
     def run_adb_safe(self, command: Union[str, List[str]], timeout: Optional[int] = None):
         """Execute adb and return :class:`FailureResult` instead of raising."""

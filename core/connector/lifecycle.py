@@ -6,7 +6,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from core.connector.constants import CONNECTOR_APK_RELATIVE, CONNECTOR_PACKAGE, CONNECTOR_VERSION
+from core.connector.apk_resolver import resolve_connector_apk_path
+from core.connector.apk_installer import install_apk_with_fallback
+from core.connector.constants import CONNECTOR_PACKAGE, CONNECTOR_VERSION
 from core.connector.models import ConnectorLifecycleRecord
 from core.connector.persistence import load_connector_record, save_connector_record
 
@@ -60,15 +62,21 @@ def install_connector(
         save_connector_record(device_root, record)
         return {"status": "already_installed", "version": record.connector_version}
 
-    apk_path = _project_root() / CONNECTOR_APK_RELATIVE
-    if not apk_path.exists():
-        record.install_error = "Connector APK not bundled with MFT-Pro"
+    apk_path = resolve_connector_apk_path()
+    if apk_path is None:
+        record.install_error = (
+            "Connector APK not found. Build connector-app or browse to select mft-pro-connector.apk."
+        )
         record.install_skipped = True
         save_connector_record(device_root, record)
         return {"status": "error", "error": record.install_error}
 
     try:
-        run_adb(["install", "-r", str(apk_path)], timeout=timeout)
+        ok, install_output = install_apk_with_fallback(run_adb, apk_path, timeout=timeout)
+        if not ok:
+            record.install_error = install_output or "ADB install failed"
+            save_connector_record(device_root, record)
+            return {"status": "error", "error": record.install_error}
     except Exception as exc:
         record.install_error = str(exc)
         save_connector_record(device_root, record)

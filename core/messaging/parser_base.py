@@ -14,7 +14,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+
+ProgressCallback = Callable[[int, str, str], None]
 
 from core.messaging.models import Conversation, ConversationMember, Message, Participant
 
@@ -35,6 +37,8 @@ class ParserContext:
     evidence_root: str
     case_id: Optional[int] = None
     device_id: Optional[int] = None
+    progress_callback: Optional[ProgressCallback] = None
+    lightweight_storage: bool = False
 
 
 @dataclass
