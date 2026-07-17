@@ -108,6 +108,9 @@ class EvidenceHubPage(QWidget):
         self.all_evidence_btn.setObjectName("primary-btn")
         self.all_evidence_btn.clicked.connect(lambda: self.category_selected.emit("all", None))
         all_btn_row.addWidget(self.all_evidence_btn)
+        self._counts_status = QLabel("")
+        self._counts_status.setObjectName("muted")
+        all_btn_row.addWidget(self._counts_status)
         all_btn_row.addStretch()
         outer.addLayout(all_btn_row)
 
@@ -140,7 +143,14 @@ class EvidenceHubPage(QWidget):
     def set_count_provider(self, provider: Callable[[], Dict[str, int]]) -> None:
         self._count_provider = provider
 
+    def set_counts_status(self, text: str) -> None:
+        self._counts_status.setText(text)
+        if text.lower().startswith("updating"):
+            for card in self._cards.values():
+                card._count_label.setText("…")
+
     def apply_counts(self, counts: Dict[str, int]) -> None:
+        self._counts_status.setText("")
         total = sum(counts.values())
         for key, card in self._cards.items():
             count = counts.get(key, 0)
@@ -167,5 +177,8 @@ class EvidenceHubPage(QWidget):
             return
         if category_key == "contacts":
             self.category_selected.emit("contacts_hub", None)
+            return
+        if category_key == "browser":
+            self.category_selected.emit("browser_hub", None)
             return
         self.category_selected.emit(category_key, None)

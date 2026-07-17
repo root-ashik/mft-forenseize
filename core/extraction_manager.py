@@ -625,7 +625,7 @@ class ExtractionManager:
         ``ui/dashboard.py`` and ``tests/test_extraction_manager.py``
         need no changes.
         """
-        return self.run_acquisition(profile="full_logical")
+        return self.run_acquisition(profile="full_device", investigation_type="full_device")
 
     def run_intelligent_acquisition(
         self,

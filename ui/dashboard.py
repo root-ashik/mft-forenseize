@@ -33,7 +33,7 @@ from core.extraction_manager import ExtractionManager
 from core.ui.acquisition_telemetry_queue import AcquisitionTelemetryQueue
 from ui.acquisition_telemetry_controller import AcquisitionTelemetryController
 from ui.qt_helpers import connect_queued
-from database.case_manager import create_device_record, get_device_record, list_cases, load_case
+from database.case_manager import CaseManager, create_device_record, get_device_record, list_cases, load_case
 from ui.acquisition_wizard import AcquisitionWizard
 from ui.acquisition_completion_dialog import AcquisitionCompletionDialog, CompletionAction
 from ui.acquisition_completion_pipeline import run_acquisition_completion_pipeline
@@ -42,19 +42,25 @@ from ui.evidence_viewer_launcher import attach_evidence_viewer
 from ui.device_resolver import resolve_device_uid
 from ui.case_dialog import CaseDialog
 from ui.conversation_viewer import ConversationViewer
+from ui.messages_viewer import MessagesViewer
 from ui.settings import SettingsView
 from ui.timeline_viewer import TimelineViewer
+from ui.calls_viewer import CallsViewer
+from ui.browser_viewer import BrowserViewer
 from ui.contacts_viewer import ContactsViewer
 from ui.forensic_sidebar import ForensicSidebar
 from ui.fullscreen_media_overlay import FullscreenMediaOverlay
 from ui.pages.applications_hub import ApplicationsHubPage
 from ui.pages.acquisition_hub import AcquisitionHubPage
 from ui.pages.cases_hub import CasesHubPage
+from ui.pages.calls_hub import CallsHubPage
+from ui.pages.browser_hub import BrowserHubPage
 from ui.pages.contacts_hub import ContactsHubPage
 from ui.pages.device_hub import DeviceHubPage
 from ui.pages.evidence_hub import EvidenceHubPage
 from ui.pages.messages_hub import MessagesHubPage
 from ui.workspace_nav import WorkspaceNavigator
+from ui.evidence_hub_counts import compute_evidence_hub_counts
 from ui.workspace_loading import WorkspaceLoadController, WorkspaceLoadingOverlay
 from core.debug.resume_info import build_resume_information
 from core.debug.connector_resume import build_connector_crash_information
@@ -199,6 +205,8 @@ class DashboardWindow(QMainWindow):
         self._timeline_host_layout: Optional[QVBoxLayout] = None
         self._active_wizard = None
         self._embedded_contacts_viewer: Optional[ContactsViewer] = None
+        self._embedded_calls_viewer: Optional[CallsViewer] = None
+        self._calls_data_by_app: Dict[str, list] = {}
         self._build_ui()
         self.refresh_timer.start()
         self.check_device()
@@ -297,6 +305,8 @@ class DashboardWindow(QMainWindow):
         self.applications_hub = ApplicationsHubPage(workspace_shell)
         self.messages_hub = MessagesHubPage(workspace_shell)
         self.contacts_hub = ContactsHubPage(workspace_shell)
+        self.calls_hub = CallsHubPage(workspace_shell)
+        self.browser_hub = BrowserHubPage(workspace_shell)
         self.cases_hub = CasesHubPage(workspace_shell)
         self.settings_page = SettingsView(workspace_shell)
 
@@ -310,6 +320,8 @@ class DashboardWindow(QMainWindow):
             ("applications", self.applications_hub),
             ("messages", self.messages_hub),
             ("contacts", self.contacts_hub),
+            ("calls", self.calls_hub),
+            ("browser", self.browser_hub),
             ("cases", self.cases_hub),
             ("settings", self.settings_page),
         ):
@@ -326,9 +338,13 @@ class DashboardWindow(QMainWindow):
             )
         )
         self.messages_hub.app_open_requested.connect(self._open_messaging_app)
+        self.calls_hub.app_open_requested.connect(self._open_calls_app)
+        self.browser_hub.app_open_requested.connect(self._open_browser_app)
         self.cases_hub.new_case_requested.connect(self.open_case_dialog)
         self.cases_hub.open_case_requested.connect(self._open_recent_cases_dialog)
         self.cases_hub.close_case_requested.connect(self._close_current_case)
+        self.cases_hub.refresh_integrity_requested.connect(self._refresh_case_integrity)
+        self.cases_hub.export_case_requested.connect(self._export_case_from_hub)
         self.navigator.navigated.connect(self._on_workspace_navigated)
 
         self.navigator.replace_root("dashboard", "Dashboard")
@@ -364,7 +380,7 @@ class DashboardWindow(QMainWindow):
             self.navigator.replace_root(page_id, title)
             self._sync_sidebar_for_page(page_id)
             if nav_id == "evidence":
-                self._refresh_evidence_counts_async()
+                QTimer.singleShot(0, self._refresh_evidence_counts_async)
             elif nav_id == "cases":
                 self.cases_hub.refresh(current_case=self.current_case)
             elif nav_id == "acquisition":
@@ -375,18 +391,31 @@ class DashboardWindow(QMainWindow):
     def _refresh_evidence_counts_async(self) -> None:
         if not self.current_case:
             return
+        self.evidence_hub.set_counts_status("Updating counts…")
+        case_number = self.current_case
+        device_uid = self._effective_device_id()
+        cases_root = Path(__file__).resolve().parent.parent / "cases"
 
-        def _work() -> Dict[str, int]:
-            return self._evidence_category_counts()
+        def _worker() -> Dict[str, int]:
+            return compute_evidence_hub_counts(
+                case_number=case_number,
+                device_uid=device_uid,
+                cases_root=cases_root,
+            )
 
-        def _done(counts: Dict[str, int]) -> None:
+        def _apply(counts: Dict[str, int]) -> None:
             self.evidence_hub.apply_counts(counts or {})
 
+        def _on_error(_message: str) -> None:
+            self.evidence_hub.set_counts_status("Counts unavailable")
+
         self.load_controller.run_background(
-            "Loading evidence statistics…",
-            _work,
-            _done,
-            parent=self,
+            "Updating evidence counts…",
+            _worker,
+            _apply,
+            on_error=_on_error,
+            show_overlay=False,
+            timeout_ms=120_000,
         )
 
     def _refresh_contacts_async(self) -> None:
@@ -394,21 +423,22 @@ class DashboardWindow(QMainWindow):
             return
         case_number = self.current_case
         device_uid = self._effective_device_id()
+        viewer = self._embedded_contacts_viewer
 
-        def _work():
+        def _worker():
             from ui.contacts_viewer import load_contacts_payload
 
             return load_contacts_payload(case_number, device_uid)
 
-        def _done(payload) -> None:
-            contacts, calls = payload
-            self._embedded_contacts_viewer.apply_loaded_data(contacts, calls)
+        def _apply(result) -> None:
+            contacts, calls = result
+            viewer.apply_loaded_data(contacts, calls)
 
         self.load_controller.run_background(
             "Loading contacts and call history…",
-            _work,
-            _done,
-            parent=self,
+            _worker,
+            _apply,
+            timeout_ms=120_000,
         )
 
     def _sync_sidebar_for_page(self, page_id: str) -> None:
@@ -424,6 +454,8 @@ class DashboardWindow(QMainWindow):
             "applications": "evidence",
             "messages": "evidence",
             "contacts": "evidence",
+            "calls": "evidence",
+            "browser": "evidence",
             "cases": "cases",
             "settings": "settings",
         }
@@ -437,7 +469,7 @@ class DashboardWindow(QMainWindow):
             self.load_controller.run_deferred("Opening messages…", lambda: self.navigator.push("messages", "Messages"))
             return
         if category == "calls_hub":
-            self._open_embedded_evidence("calls", None, title="Calls")
+            self._open_calls_hub()
             return
         if category == "timeline":
             self._open_embedded_timeline()
@@ -447,6 +479,9 @@ class DashboardWindow(QMainWindow):
             return
         if category == "contacts_hub":
             self._open_contacts_hub()
+            return
+        if category == "browser_hub":
+            self._open_browser_hub()
             return
         label = category.replace("_", " ").title()
         self._open_embedded_evidence(category, source if isinstance(source, str) else None, title=label)
@@ -458,24 +493,211 @@ class DashboardWindow(QMainWindow):
         case_number = self.current_case
         device_uid = self._effective_device_id()
 
-        def _work():
+        def _open() -> None:
             from ui.contacts_viewer import load_contacts_payload
 
-            return load_contacts_payload(case_number, device_uid)
-
-        def _done(payload) -> None:
             self.contacts_hub.ensure_loaded()
-            contacts, calls = payload
-            if self._embedded_contacts_viewer is not None:
-                self._embedded_contacts_viewer.apply_loaded_data(contacts, calls)
             self.navigator.push("contacts", "Contacts")
 
-        self.load_controller.run_background(
-            "Loading contacts and call history…",
-            _work,
-            _done,
-            parent=self,
+            def _load() -> None:
+                contacts, calls = load_contacts_payload(case_number, device_uid)
+                if self._embedded_contacts_viewer is not None:
+                    self._embedded_contacts_viewer.apply_loaded_data(contacts, calls)
+
+            QTimer.singleShot(0, _load)
+
+        self.load_controller.run_deferred("Opening contacts…", _open)
+
+    def _open_calls_hub(self) -> None:
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case", "Open or create a case first.")
+            return
+        self.load_controller.run_deferred("Opening calls…", lambda: self.navigator.push("calls", "Calls"))
+
+    def _open_browser_hub(self) -> None:
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case", "Open or create a case first.")
+            return
+        self.load_controller.run_deferred("Opening browser…", lambda: self.navigator.push("browser", "Browser"))
+
+    def _browser_app_title(self, app_key: str) -> str:
+        titles = {
+            "all": "All Browsers",
+            "chrome": "Google Chrome",
+            "firefox": "Firefox",
+            "edge": "Microsoft Edge",
+            "brave": "Brave",
+            "samsung_internet": "Samsung Internet",
+        }
+        return titles.get(app_key, app_key.replace("_", " ").title())
+
+    def _show_browser_app(self, app_key: str) -> None:
+        title = self._browser_app_title(app_key)
+        self._embed_browser_viewer()
+        self.browser_hub.show_browser(app_key)
+        self.navigator.push("browser", title, params={"app": app_key})
+
+    def _open_browser_app(self, app_key: str) -> None:
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case", "Open a case first.")
+            return
+
+        from ui.browser_prepare_worker import run_browser_prepare_async
+
+        title = self._browser_app_title(app_key)
+        parse_key = None if app_key == "all" else app_key
+
+        def _on_prepared(ready: bool, message: str) -> None:
+            if not ready:
+                if message:
+                    QMessageBox.warning(self, f"{title} Unavailable", message)
+                return
+            self.load_controller.run_deferred(
+                f"Loading {title}…",
+                lambda: self._show_browser_app(app_key),
+            )
+
+        run_browser_prepare_async(
+            self,
+            case_number=self.current_case,
+            device_uid=self.current_device or "",
+            app_key=parse_key,
+            on_complete=_on_prepared,
+            progress_title=f"Loading {title}",
         )
+
+    def _embed_browser_viewer(self) -> None:
+        if not self.current_case:
+            return
+
+        def _factory(app_key: str) -> QWidget:
+            return BrowserViewer(
+                self.current_case,
+                self._effective_device_id(),
+                app_key=app_key,
+            )
+
+        self.browser_hub.set_viewer_factory(_factory)
+
+    def _calls_app_title(self, app_key: str) -> str:
+        titles = {
+            "phone": "Phone",
+            "whatsapp": "WhatsApp",
+            "telegram": "Telegram",
+            "signal": "Signal",
+            "messenger": "Messenger",
+            "instagram": "Instagram",
+            "all": "All Calls",
+        }
+        return titles.get(app_key, app_key.replace("_", " ").title())
+
+    def _load_calls_for_app(self, app_key: str) -> list:
+        from core.device.calls_loader import load_calls_for_app
+        from database.case_manager import CaseManager
+
+        evidence_root = (
+            CaseManager().cases_root
+            / self.current_case
+            / "devices"
+            / (self._effective_device_id() or "")
+            / "evidence"
+        )
+        if not evidence_root.exists():
+            return []
+        return load_calls_for_app(
+            evidence_root,
+            case_number=self.current_case,
+            device_uid=self._effective_device_id(),
+            app_key=app_key,
+        )
+
+    def _show_calls_app(self, app_key: str) -> None:
+        title = self._calls_app_title(app_key)
+        self._calls_data_by_app[app_key] = self._load_calls_for_app(app_key)
+        self._embed_calls_viewer()
+        self.calls_hub.show_calls(app_key)
+        self.navigator.push("calls", title, params={"app": app_key})
+
+    def _open_calls_app(self, app_key: str) -> None:
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case", "Open a case first.")
+            return
+
+        if app_key == "phone":
+            self.load_controller.run_deferred(
+                "Loading phone call logs…",
+                lambda: self._show_calls_app("phone"),
+            )
+            return
+
+        if app_key == "whatsapp":
+            from ui.whatsapp_prepare_worker import run_whatsapp_prepare_async
+
+            def _on_prepared(ready: bool, message: str) -> None:
+                if not ready:
+                    return
+                self.load_controller.run_deferred(
+                    "Loading WhatsApp calls…",
+                    lambda: self._show_calls_app("whatsapp"),
+                )
+
+            run_whatsapp_prepare_async(
+                self,
+                case_number=self.current_case,
+                device_uid=self.current_device or "",
+                on_complete=_on_prepared,
+                progress_title="Loading WhatsApp Calls",
+                show_success_dialog=False,
+            )
+            return
+
+        supported = {"telegram", "signal", "messenger", "instagram"}
+        if app_key in supported:
+            from ui.messaging_prepare_worker import run_messaging_prepare_async
+
+            title = self._calls_app_title(app_key)
+
+            def _on_prepared(ready: bool, message: str) -> None:
+                if not ready:
+                    if message:
+                        QMessageBox.warning(self, f"{title} Calls Unavailable", message)
+                    return
+                self.load_controller.run_deferred(
+                    f"Loading {title} calls…",
+                    lambda: self._show_calls_app(app_key),
+                )
+
+            run_messaging_prepare_async(
+                self,
+                case_number=self.current_case,
+                device_uid=self.current_device or "",
+                app_key=app_key,
+                on_complete=_on_prepared,
+                progress_title=f"Loading {title} Calls",
+            )
+            return
+
+        QMessageBox.information(
+            self,
+            "Unsupported Source",
+            f"{self._calls_app_title(app_key)} calls are not supported yet.",
+        )
+
+    def _embed_calls_viewer(self) -> None:
+        if not self.current_case:
+            return
+
+        def _factory(app_key: str) -> QWidget:
+            viewer = CallsViewer(
+                self.current_case,
+                self._effective_device_id(),
+                app_key=app_key,
+            )
+            viewer.apply_loaded_data(self._calls_data_by_app.get(app_key, []))
+            self._embedded_calls_viewer = viewer
+            return viewer
+
+        self.calls_hub.set_calls_host_factory(_factory)
 
     def _open_applications_hub(self) -> None:
         if not self.current_case:
@@ -484,24 +706,16 @@ class DashboardWindow(QMainWindow):
         case_number = self.current_case
         device_uid = self._effective_device_id()
 
-        def _work():
+        def _open() -> None:
             from ui.pages.applications_hub import load_applications_entries
 
-            return load_applications_entries(case_number, device_uid)
-
-        def _done(payload) -> None:
-            evidence_root, entries = payload
+            evidence_root, entries = load_applications_entries(case_number, device_uid)
             self.applications_hub._case_number = case_number
             self.applications_hub._device_uid = device_uid
             self.applications_hub.apply_entries(evidence_root, entries)
             self.navigator.push("applications", "Applications")
 
-        self.load_controller.run_background(
-            "Loading applications…",
-            _work,
-            _done,
-            parent=self,
-        )
+        self.load_controller.run_deferred("Loading applications…", _open)
 
     def _open_embedded_timeline(self) -> None:
         if not self.current_case:
@@ -562,19 +776,42 @@ class DashboardWindow(QMainWindow):
         self.fullscreen_overlay.show_record(record, neighbors=neighbor_list, device_root=device_root)
         self.fullscreen_overlay.resize_to_parent()
 
+    def _messaging_app_title(self, app_key: str) -> str:
+        titles = {
+            "whatsapp": "WhatsApp",
+            "telegram": "Telegram",
+            "signal": "Signal",
+            "messenger": "Messenger",
+            "instagram": "Instagram",
+            "sms": "SMS / MMS",
+        }
+        return titles.get(app_key, app_key.replace("_", " ").title())
+
+    def _show_messaging_app(self, app_key: str) -> None:
+        title = self._messaging_app_title(app_key)
+        self._embed_conversation_viewer()
+        self.messages_hub.show_conversation(app_key)
+        self.navigator.push("messages", title, params={"app": app_key})
+
     def _open_messaging_app(self, app_key: str) -> None:
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case", "Open a case first.")
+            return
+
+        if app_key == "sms":
+            self.load_controller.run_deferred(
+                "Opening SMS…",
+                lambda: self._show_messaging_app("sms"),
+            )
+            return
+
         if app_key == "whatsapp":
-            if not self.current_case:
-                QMessageBox.warning(self, "No Case", "Open a case first.")
-                return
             from ui.whatsapp_prepare_worker import run_whatsapp_prepare_async
 
             def _on_prepared(ready: bool, message: str) -> None:
                 if not ready:
                     return
-                self._embed_conversation_viewer()
-                self.messages_hub.show_conversation("whatsapp")
-                self.navigator.push("messages", "WhatsApp", params={"app": app_key})
+                self._show_messaging_app("whatsapp")
 
             run_whatsapp_prepare_async(
                 self,
@@ -585,18 +822,55 @@ class DashboardWindow(QMainWindow):
                 show_success_dialog=False,
             )
             return
-        self._open_embedded_evidence("messages", app_key, title=f"Messages → {app_key.title()}")
+
+        supported = {"telegram", "signal", "messenger", "instagram"}
+        if app_key in supported:
+            from ui.messaging_prepare_worker import run_messaging_prepare_async
+
+            title = self._messaging_app_title(app_key)
+
+            def _on_prepared(ready: bool, message: str) -> None:
+                if not ready:
+                    if message:
+                        QMessageBox.warning(self, f"{title} Unavailable", message)
+                    return
+                self._show_messaging_app(app_key)
+
+            run_messaging_prepare_async(
+                self,
+                case_number=self.current_case,
+                device_uid=self.current_device or "",
+                app_key=app_key,
+                on_complete=_on_prepared,
+                progress_title=f"Loading {title}",
+            )
+            return
+
+        QMessageBox.information(
+            self,
+            "Unsupported App",
+            f"{self._messaging_app_title(app_key)} is not supported yet.",
+        )
 
     def _embed_conversation_viewer(self) -> None:
         if not self.current_case:
             return
 
         def _factory(app_key: str) -> QWidget:
-            if app_key != "whatsapp":
-                placeholder = QLabel(f"{app_key.title()} conversations will open here.")
-                placeholder.setObjectName("muted")
-                return placeholder
-            viewer = ConversationViewer(case_number=self.current_case, device_uid=self.current_device)
+            if app_key == "sms":
+                viewer = MessagesViewer(
+                    case_number=self.current_case,
+                    device_uid=self._effective_device_id(),
+                )
+                widget = viewer.takeCentralWidget()
+                viewer.hide()
+                return widget or QLabel("SMS viewer unavailable.")
+
+            viewer = ConversationViewer(
+                case_number=self.current_case,
+                device_uid=self._effective_device_id(),
+                focus_app_key=app_key,
+            )
             widget = viewer.takeCentralWidget()
             viewer.hide()
             self.conversation_viewer = viewer
@@ -606,10 +880,90 @@ class DashboardWindow(QMainWindow):
 
     def _wire_workspace_providers(self) -> None:
         self.cases_hub.set_case_list_provider(list_cases)
+        self.cases_hub.set_integrity_provider(lambda case_number: CaseManager().get_case_integrity(case_number))
         self.cases_hub.refresh(current_case=self.current_case)
         self.evidence_hub.set_count_provider(self._evidence_category_counts)
         self.contacts_hub.set_view_factory(self._build_contacts_widget)
         self.acquisition_hub.set_log_provider(lambda: self.logs.toPlainText() if hasattr(self, "logs") else "")
+
+    def _refresh_case_integrity(self, case_number: str) -> None:
+        def _worker():
+            return CaseManager().refresh_case_integrity(case_number)
+
+        def _apply(integrity: dict) -> None:
+            self.cases_hub.show_integrity_for_case(case_number, integrity)
+            QMessageBox.information(
+                self,
+                "Case Integrity Updated",
+                f"Case {case_number}\n\nMD5: {integrity.get('case_md5')}\nSHA-1: {integrity.get('case_sha1')}\n"
+                f"Evidence files: {integrity.get('evidence_count', 0):,}",
+            )
+
+        def _on_error(message: str) -> None:
+            QMessageBox.warning(self, "Integrity Update Failed", message)
+
+        self.load_controller.run_background(
+            f"Computing hashes for {case_number}…",
+            _worker,
+            _apply,
+            on_error=_on_error,
+            timeout_ms=300_000,
+        )
+
+    def _export_case_from_hub(self, case_number: str) -> None:
+        from PySide6.QtWidgets import QFileDialog
+
+        from core.reporting.case_export import CaseExportService
+        from ui.evidence_export_dialog import EvidenceExportDialog
+
+        dialog = EvidenceExportDialog(
+            available_scopes=[EvidenceExportDialog.SCOPE_ENTIRE_CASE],
+            default_scope=EvidenceExportDialog.SCOPE_ENTIRE_CASE,
+            title=f"Export Case {case_number}",
+            parent=self,
+        )
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        fmt = dialog.selected_format()
+        service = CaseExportService()
+        default_path = service.default_export_path(case_number, fmt)
+        filter_map = {
+            "csv": "CSV Files (*.csv)",
+            "excel": "Excel Files (*.xlsx)",
+            "pdf": "PDF Files (*.pdf)",
+        }
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Case",
+            str(default_path),
+            filter_map.get(fmt, "All Files (*.*)"),
+        )
+        if not path:
+            return
+        export_path = Path(path)
+
+        def _worker() -> int:
+            return service.export(
+                case_number,
+                export_path,
+                fmt,
+                device_uid=None,
+                title=f"Case Export — {case_number}",
+            )
+
+        def _apply(count: int) -> None:
+            QMessageBox.information(self, "Export Complete", f"Exported {count:,} evidence record(s) to:\n{export_path}")
+
+        def _on_error(message: str) -> None:
+            QMessageBox.warning(self, "Export Failed", message)
+
+        self.load_controller.run_background(
+            f"Exporting case {case_number}…",
+            _worker,
+            _apply,
+            on_error=_on_error,
+            timeout_ms=300_000,
+        )
 
     def _build_contacts_widget(self) -> QWidget:
         if not self.current_case:
@@ -631,85 +985,27 @@ class DashboardWindow(QMainWindow):
         if not self.current_case:
             return {}
         try:
-            repo = self.evidence_manager.repository
-            counts = repo.count_by_category(case_number=self.current_case, device_uid=self._effective_device_id())
-            mapped: Dict[str, int] = {}
-            for key in ("images", "videos", "audio", "documents", "messages", "browser", "applications", "contacts", "deleted"):
-                mapped[key] = 0
-            for category, count in counts.items():
-                lower = (category or "").lower()
-                if "image" in lower:
-                    mapped["images"] = mapped.get("images", 0) + count
-                elif "video" in lower:
-                    mapped["videos"] = mapped.get("videos", 0) + count
-                elif "audio" in lower:
-                    mapped["audio"] = mapped.get("audio", 0) + count
-                elif "document" in lower:
-                    mapped["documents"] = mapped.get("documents", 0) + count
-                elif "message" in lower or "chat" in lower:
-                    mapped["messages"] = mapped.get("messages", 0) + count
-                elif "browser" in lower:
-                    mapped["browser"] = mapped.get("browser", 0) + count
-                elif "contact" in lower:
-                    mapped["contacts"] = mapped.get("contacts", 0) + count
-                elif "app" in lower:
-                    mapped["applications"] = mapped.get("applications", 0) + count
-                elif "recover" in lower or "deleted" in lower:
-                    mapped["deleted"] = mapped.get("deleted", 0) + count
-            mapped["applications"] = max(mapped.get("applications", 0), self._installed_app_count())
-            mapped["contacts"] = max(mapped.get("contacts", 0), self._device_contacts_count())
-            return mapped
+            cases_root = Path(__file__).resolve().parent.parent / "cases"
+            return compute_evidence_hub_counts(
+                case_number=self.current_case,
+                device_uid=self._effective_device_id(),
+                cases_root=cases_root,
+            )
         except Exception:
             return {}
 
-    def _installed_app_count(self) -> int:
-        device_id = self._effective_device_id()
-        if not self.current_case or not device_id:
-            return 0
-        evidence_root = self._build_case_path() / "devices" / device_id / "evidence"
-        if not evidence_root.exists():
-            return 0
-        try:
-            from core.acquisition.app_inventory import AppListCategory, load_inventory_from_evidence
-
-            entries = load_inventory_from_evidence(evidence_root)
-            return sum(
-                1
-                for entry in entries
-                if not entry.removed
-                and entry.category
-                in {
-                    AppListCategory.INSTALLED_USER.value,
-                    AppListCategory.INSTALLED_SYSTEM.value,
-                    AppListCategory.DISABLED_HIDDEN.value,
-                    AppListCategory.LAUNCHER_HIDDEN.value,
-                }
-            )
-        except Exception:
-            return 0
-
-    def _device_contacts_count(self) -> int:
-        device_id = self._effective_device_id()
-        if not self.current_case or not device_id:
-            return 0
-        evidence_root = self._build_case_path() / "devices" / device_id / "evidence"
-        if not evidence_root.exists():
-            return 0
-        try:
-            from core.device.contacts_loader import load_device_contacts
-
-            return len(load_device_contacts(evidence_root))
-        except Exception:
-            return 0
-
     def _on_workspace_navigated(self, page_id: str, params: dict) -> None:
         self._sync_sidebar_for_page(page_id)
+        if page_id == "messages" and not params.get("app"):
+            self.messages_hub.show_app_picker()
+        if page_id == "calls" and not params.get("app"):
+            self.calls_hub.show_app_picker()
+        if page_id == "browser" and not params.get("app"):
+            self.browser_hub.show_app_picker()
         if page_id == "evidence_hub":
-            self._refresh_evidence_counts_async()
+            QTimer.singleShot(0, self._refresh_evidence_counts_async)
         if page_id == "cases":
             self.cases_hub.refresh(current_case=self.current_case)
-        if page_id == "contacts":
-            self.contacts_hub.ensure_loaded()
         if page_id == "acquisition":
             self.acquisition_hub.refresh_logs()
         if hasattr(self, "fullscreen_overlay"):
@@ -1196,7 +1492,7 @@ class DashboardWindow(QMainWindow):
 
         def _open() -> None:
             self.navigator.replace_root("evidence_hub", "Evidence Explorer")
-            self._refresh_evidence_counts_async()
+            QTimer.singleShot(0, self._refresh_evidence_counts_async)
 
         self.load_controller.run_deferred("Loading evidence explorer…", _open)
 

@@ -168,6 +168,14 @@ def _apply_file_type_group(kwargs: Dict[str, Any], file_type: str) -> None:
         kwargs["extension_in"] = list(extensions)
 
 
+def _deleted_all_types_scope(scope: Optional[Dict[str, Any]]) -> bool:
+    """True when the Deleted hub shows every file type (not a typed sub-source)."""
+    scope = scope or {}
+    if scope.get("artifact_category") != "deleted":
+        return False
+    return not scope.get("extension_in")
+
+
 def _apply_category_filter(kwargs: Dict[str, Any], category_filter: str) -> None:
     if not category_filter or category_filter == "All Categories":
         return
@@ -268,7 +276,15 @@ def build_evidence_query_kwargs(
     elif scope.get("scope") == "artifact_category":
         kwargs = apply_artifact_scope_to_query_kwargs(scope, kwargs)
 
-    _apply_category_filter(kwargs, category_filter)
+    if _deleted_all_types_scope(scope):
+        # Avoid leftover Images/Video toolbar filters narrowing deleted results to one media type.
+        if category_filter in ("All Categories", "Deleted", "Recovered", "Bookmarks"):
+            _apply_category_filter(kwargs, category_filter)
+        if file_type_filter and file_type_filter != "All File Types":
+            _apply_file_type_group(kwargs, file_type_filter)
+    else:
+        _apply_category_filter(kwargs, category_filter)
+        _apply_file_type_group(kwargs, file_type_filter)
 
     if extension_filter and extension_filter != "All Extensions":
         kwargs["extension"] = extension_filter.lstrip(".")
@@ -289,8 +305,6 @@ def build_evidence_query_kwargs(
         prefix = APPLICATION_PREFIXES.get(application_filter)
         if prefix:
             kwargs["category_prefix"] = prefix
-
-    _apply_file_type_group(kwargs, file_type_filter)
 
     if status_filter and status_filter != "All Status":
         if status_filter == "Bookmarked":

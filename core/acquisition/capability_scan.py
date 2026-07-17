@@ -238,6 +238,24 @@ def _installed_packages(run_adb: Callable[..., str], timeout: int) -> Set[str]:
         return set()
 
 
+def _installed_browsers(installed_packages: Set[str]) -> List[Dict[str, str]]:
+    from core.browser.chromium_config import CHROMIUM_PACKAGES
+    from core.browser.firefox_config import FIREFOX_PACKAGES
+
+    browsers: List[Dict[str, str]] = []
+    for package in (*CHROMIUM_PACKAGES.values(), *FIREFOX_PACKAGES.values()):
+        if not package.active or package.package_name not in installed_packages:
+            continue
+        browsers.append(
+            {
+                "package_name": package.package_name,
+                "app_key": package.app_key,
+                "display_name": package.display_name,
+            }
+        )
+    return browsers
+
+
 def _adb_available(run_adb: Callable[..., str], timeout: int) -> bool:
     try:
         output = run_adb(["devices"], timeout=timeout) or ""
@@ -361,6 +379,8 @@ def run_capability_scan(
         progress_callback=lambda _key, message: _emit("messaging", message, fraction=0.55),
     )
 
+    browsers = _installed_browsers(installed_packages)
+
     planned_stages, skipped_stages = resolve_planned_stages(
         investigation.key,
         {"messaging": messaging},
@@ -383,7 +403,7 @@ def run_capability_scan(
         "installed_package_count": len(installed_packages),
         "path_providers_ready": path_providers_ready,
         "messaging": messaging,
-        "browsers": {"scan_deferred": True},
+        "browsers": {"installed": browsers, "count": len(browsers)},
         "system_artifacts": {"scan_deferred": True},
         "permissions_summary": {
             "adb_available": _adb_available(adb, cap_adb_timeout(timeout)),

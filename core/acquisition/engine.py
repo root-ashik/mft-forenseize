@@ -1406,6 +1406,13 @@ class AcquisitionEngine:
         custody = self._write_chain_of_custody()
         self._emit_pipeline("verify_hashes", "Integrity verification complete", fraction=1.0)
 
+        try:
+            from database.case_manager import CaseManager
+
+            CaseManager().refresh_case_integrity(self.case_number)
+        except Exception as exc:
+            self._diagnostic("WARNING", f"Case integrity refresh failed: {exc}")
+
         return {
             "manifest": manifest_result,
             "evidence_registered": registered_count,

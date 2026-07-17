@@ -62,7 +62,11 @@ INVESTIGATION_TYPES: Dict[str, InvestigationType] = {
     "full_device": InvestigationType(
         key="full_device",
         label="Full Device Acquisition",
-        description="Maximum coverage for varied Android devices — all stages, full storage sweep, and deleted-file recovery.",
+        description=(
+            "Maximum coverage — contacts, SMS, call logs, all messaging apps, browser artifacts "
+            "(history, downloads, bookmarks, cookies, cache), media, system data, full storage, "
+            "and deleted-file recovery."
+        ),
         stages=(
             "device_information",
             "installed_apps",

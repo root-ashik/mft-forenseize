@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import csv
 import json
 import sys
 from datetime import datetime
@@ -28,6 +27,8 @@ from PySide6.QtWidgets import (
 
 from core.evidence.legacy_migration import migrate_legacy_evidence_index
 from core.evidence.manager import EvidenceManager
+from core.reporting.case_export import CaseExportService
+from core.reporting.evidence_export import export_artifact_file
 from core.utils.logger import get_logger
 from database.case_manager import get_device_record, load_case
 from database.repositories.acquisition_repository import AcquisitionRepository
@@ -44,6 +45,7 @@ from ui.evidence_viewer.query_builder import build_evidence_query_kwargs, resolv
 from ui.evidence_viewer.status_bar import EvidenceStatusBar
 from ui.evidence_viewer.thumbnail_cache import ThumbnailCache
 from ui.evidence_viewer.workers import EvidenceQueryWorker
+from ui.evidence_export_dialog import EvidenceExportDialog
 
 logger = get_logger(__name__)
 
@@ -363,10 +365,41 @@ class EvidenceViewer(QMainWindow):
         else:
             self.content_stack.setCurrentIndex(0)
 
-    def _refresh_tree(self) -> None:
-        category_counts = self.evidence_repository.count_by_category(
-            case_number=self.case_number, device_uid=self.device_uid
+    def _category_counts_with_flags(self) -> Dict[str, int]:
+        counts = dict(
+            self.evidence_repository.count_by_category(
+                case_number=self.case_number,
+                device_uid=self.device_uid,
+            )
         )
+        counts["_deleted_flag_count"] = self.evidence_repository.count(
+            case_number=self.case_number,
+            device_uid=self.device_uid,
+            deleted_flag=True,
+        )
+        counts["_recovered_flag_count"] = self.evidence_repository.count(
+            case_number=self.case_number,
+            device_uid=self.device_uid,
+            recovered_flag=True,
+        )
+        counts["_deleted_or_recovered_count"] = self.evidence_repository.count(
+            case_number=self.case_number,
+            device_uid=self.device_uid,
+            deleted_or_recovered=True,
+        )
+        from ui.evidence_viewer.artifact_categories import deleted_type_extension_groups
+
+        for key, extensions in deleted_type_extension_groups().items():
+            counts[f"_deleted_{key}_count"] = self.evidence_repository.count(
+                case_number=self.case_number,
+                device_uid=self.device_uid,
+                deleted_or_recovered=True,
+                extension_in=list(extensions),
+            )
+        return counts
+
+    def _refresh_tree(self) -> None:
+        category_counts = self._category_counts_with_flags()
         bookmarked_count = self.evidence_repository.count(
             case_number=self.case_number, device_uid=self.device_uid, bookmark_flag=True
         )
@@ -553,9 +586,7 @@ class EvidenceViewer(QMainWindow):
 
     def _on_scope_changed(self, scope: Dict[str, Any]) -> None:
         self.selected_scope = scope
-        category_counts = self.evidence_repository.count_by_category(
-            case_number=self.case_number, device_uid=self.device_uid
-        )
+        category_counts = self._category_counts_with_flags()
         artifact_key = scope.get("artifact_category", "all")
         self.stats_dashboard.highlight(artifact_key if artifact_key != "all" else None)
         self.source_browser.rebuild(artifact_key, category_counts=category_counts)
@@ -566,10 +597,10 @@ class EvidenceViewer(QMainWindow):
         """Jump to an artifact category (and optional source) from the main app sidebar."""
         from ui.evidence_viewer.artifact_categories import scope_for_investigation_category, scope_for_source
 
-        category_counts = self.evidence_repository.count_by_category(
-            case_number=self.case_number,
-            device_uid=self.device_uid,
-        )
+        if category_key == "deleted":
+            self.filter_toolbar.reset_filters()
+
+        category_counts = self._category_counts_with_flags()
         if source_key:
             self.selected_scope = scope_for_source(category_key, source_key)
         else:
@@ -630,19 +661,120 @@ class EvidenceViewer(QMainWindow):
         self._schedule_filter()
 
     def _export_single_record(self, record: Dict[str, Any]) -> None:
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Artifact",
-            record.get("filename") or "artifact",
+        self._open_export_dialog(default_scope=EvidenceExportDialog.SCOPE_SELECTED, selected_record=record)
+
+    def _open_export_dialog(
+        self,
+        *,
+        default_scope: str = EvidenceExportDialog.SCOPE_CURRENT_VIEW,
+        selected_record: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if not self.case_number:
+            QMessageBox.warning(self, "Export", "No case is loaded.")
+            return
+
+        selected = selected_record or (self.evidence_table.selected_records()[:1] or [None])[0]
+        scopes = [EvidenceExportDialog.SCOPE_CURRENT_VIEW, EvidenceExportDialog.SCOPE_ENTIRE_CASE]
+        if selected:
+            scopes.insert(0, EvidenceExportDialog.SCOPE_SELECTED)
+            if default_scope not in scopes:
+                default_scope = EvidenceExportDialog.SCOPE_SELECTED
+
+        dialog = EvidenceExportDialog(
+            available_scopes=scopes,
+            default_scope=default_scope,
+            title="Export Evidence",
+            parent=self,
         )
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        self._perform_export(
+            scope=dialog.selected_scope(),
+            fmt=dialog.selected_format(),
+            selected_record=selected if dialog.selected_scope() == EvidenceExportDialog.SCOPE_SELECTED else None,
+        )
+
+    def _perform_export(
+        self,
+        *,
+        scope: str,
+        fmt: str,
+        selected_record: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        fmt = (fmt or "csv").lower()
+        default_name = f"{self.case_number}_export"
+        if scope == EvidenceExportDialog.SCOPE_SELECTED and selected_record:
+            default_name = selected_record.get("filename") or default_name
+
+        if fmt == "raw":
+            if not selected_record:
+                QMessageBox.warning(self, "Export", "Select a file to export the original artifact.")
+                return
+            path, _ = QFileDialog.getSaveFileName(self, "Export Original File", default_name)
+            if not path:
+                return
+            try:
+                export_artifact_file(selected_record, Path(path), device_root=self._device_root())
+            except Exception as exc:
+                QMessageBox.warning(self, "Export Failed", str(exc))
+                return
+            QMessageBox.information(self, "Export", f"Exported original file to:\n{path}")
+            return
+
+        filter_map = {
+            "csv": "CSV Files (*.csv)",
+            "excel": "Excel Files (*.xlsx)",
+            "pdf": "PDF Files (*.pdf)",
+        }
+        if fmt not in filter_map:
+            QMessageBox.warning(self, "Export", f"Unsupported format: {fmt}")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export Evidence", f"{default_name}.{fmt if fmt != 'excel' else 'xlsx'}", filter_map[fmt])
         if not path:
             return
-        source = resolve_evidence_file_path(record, device_root=self._device_root())
-        if not source.is_file():
-            QMessageBox.warning(self, "Export", "Artifact file is not available on disk.")
+
+        service = CaseExportService()
+        try:
+            if scope == EvidenceExportDialog.SCOPE_SELECTED:
+                if not selected_record:
+                    QMessageBox.warning(self, "Export", "Select a file to export.")
+                    return
+                evidence_id = int(selected_record.get("id") or 0)
+                count = service.export(
+                    self.case_number,
+                    Path(path),
+                    fmt,
+                    device_uid=self.device_uid,
+                    evidence_ids=[evidence_id] if evidence_id else None,
+                    title=f"Evidence Export — {selected_record.get('filename') or evidence_id}",
+                )
+            elif scope == EvidenceExportDialog.SCOPE_ENTIRE_CASE:
+                count = service.export(
+                    self.case_number,
+                    Path(path),
+                    fmt,
+                    device_uid=None,
+                    title=f"Case Export — {self.case_number}",
+                )
+            else:
+                if not self.filtered_ids:
+                    QMessageBox.information(self, "Export", "No evidence rows to export.")
+                    return
+                count = service.export(
+                    self.case_number,
+                    Path(path),
+                    fmt,
+                    device_uid=self.device_uid,
+                    evidence_ids=self.filtered_ids[:5000],
+                    title=f"Filtered Evidence — {self.case_number}",
+                )
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", str(exc))
             return
-        Path(path).write_bytes(source.read_bytes())
-        QMessageBox.information(self, "Export", f"Exported to {path}")
+        QMessageBox.information(self, "Export", f"Exported {count:,} record(s) to:\n{path}")
+
+    def _export_current_view(self) -> None:
+        self._open_export_dialog(default_scope=EvidenceExportDialog.SCOPE_CURRENT_VIEW)
 
     def _open_record_folder(self, record: Dict[str, Any]) -> None:
         import os
@@ -680,25 +812,6 @@ class EvidenceViewer(QMainWindow):
         self.selected_scope = {"scope": "all"}
         self.filter_toolbar.hash_box.setText(record["sha256"])
         self._apply_filter_now()
-
-    def _export_current_view(self) -> None:
-        if not self.filtered_ids:
-            QMessageBox.information(self, "Export", "No evidence rows to export.")
-            return
-        path, _ = QFileDialog.getSaveFileName(self, "Export Current View", "", "CSV Files (*.csv)")
-        if not path:
-            return
-        records = self.evidence_repository.find_many_by_ids(self.filtered_ids[:5000])
-        ordered = [records[eid] for eid in self.filtered_ids[:5000] if eid in records]
-        fieldnames = [
-            "id", "filename", "category", "size", "sha256", "created_time", "modified_time", "acquired_time", "collector_name",
-        ]
-        with open(path, "w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
-            writer.writeheader()
-            for row in ordered:
-                writer.writerow(row)
-        QMessageBox.information(self, "Export", f"Exported {len(ordered):,} rows.")
 
     # -- header / acquisition status ----------------------------------------
 

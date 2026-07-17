@@ -24,7 +24,10 @@ from PySide6.QtWidgets import (
 )
 
 from core.device.sms_loader import DeviceMessage, load_device_messages
+from core.reporting.view_rows import MESSAGE_COLUMNS, messages_to_rows
 from database.case_manager import CaseManager
+from ui.data_export_actions import prompt_and_export_rows
+from ui.evidence_export_dialog import DataExportDialog
 
 
 class MessagesViewer(QMainWindow):
@@ -58,6 +61,9 @@ class MessagesViewer(QMainWindow):
         refresh_btn = QPushButton("Refresh")
         refresh_btn.clicked.connect(self.refresh)
         header.addWidget(refresh_btn)
+        export_btn = QPushButton("Export…")
+        export_btn.clicked.connect(self._export_data)
+        header.addWidget(export_btn)
         root.addLayout(header)
 
         subtitle = QLabel(f"Case {case_number} · Device {device_uid or 'all'}")
@@ -177,4 +183,42 @@ class MessagesViewer(QMainWindow):
             f"Thread: {message.thread_id or '—'}\n"
             f"Source: {message.source}\n\n"
             f"{message.body}"
+        )
+
+    def _selected_message(self) -> Optional[DeviceMessage]:
+        selected = self.table.selectionModel().selectedRows()
+        if not selected:
+            return None
+        row_index = selected[0].row()
+        if row_index < 0 or row_index >= len(self.filtered_messages):
+            return None
+        return self.filtered_messages[row_index]
+
+    def _export_data(self) -> None:
+        scopes = [DataExportDialog.SCOPE_CURRENT_VIEW, DataExportDialog.SCOPE_ALL]
+        default_scope = DataExportDialog.SCOPE_CURRENT_VIEW
+        if self._selected_message() is not None:
+            scopes.insert(0, DataExportDialog.SCOPE_SELECTED)
+            default_scope = DataExportDialog.SCOPE_SELECTED
+
+        prompt_and_export_rows(
+            self,
+            title=f"Export Messages — {self.case_number}",
+            export_basename=f"{self.case_number}_sms_messages",
+            columns=MESSAGE_COLUMNS,
+            scope_providers={
+                DataExportDialog.SCOPE_SELECTED: lambda: messages_to_rows([self._selected_message()] if self._selected_message() else []),
+                DataExportDialog.SCOPE_CURRENT_VIEW: lambda: messages_to_rows(self.filtered_messages),
+                DataExportDialog.SCOPE_ALL: lambda: messages_to_rows(self.messages),
+            },
+            available_scopes=scopes,
+            default_scope=default_scope,
+            scope_labels={
+                DataExportDialog.SCOPE_SELECTED: "Selected message",
+                DataExportDialog.SCOPE_CURRENT_VIEW: "Current filtered view",
+                DataExportDialog.SCOPE_ALL: "All messages",
+            },
+            case_number=self.case_number,
+            sheet_name="Messages",
+            pdf_columns=MESSAGE_COLUMNS[:5],
         )

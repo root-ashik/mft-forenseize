@@ -7,7 +7,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from core.connector.apk_check import connector_apk_status
 from core.connector.collector import ConnectorCollector
-from core.connector.install_workflow import run_connector_install_workflow
+from core.connector.install_workflow import launch_connector_app, run_connector_install_workflow
 from core.connector.lifecycle import (
     is_connector_installed,
     record_skip_install,
@@ -16,6 +16,7 @@ from core.connector.lifecycle import (
 from core.connector.merge import merge_connector_evidence
 from core.connector.models import ConnectorLifecycleRecord
 from core.connector.persistence import load_connector_record, save_connector_record
+from core.connector.permissions import check_connector_permissions
 from core.connector.session import generate_session
 from core.connector.verification import can_uninstall_connector, mark_workflow_partial, update_workflow_from_engine_result, verify_connector_export
 
@@ -85,6 +86,16 @@ class ConnectorLifecycleManager:
         if not is_connector_installed(self.run_adb):
             return {"status": "skipped", "reason": "connector not on device"}
 
+        permission_result = check_connector_permissions(self.run_adb)
+        if not permission_result.get("all_granted"):
+            missing = ", ".join(permission_result.get("missing_labels") or [])
+            self.log(
+                "WARNING",
+                f"Connector permissions missing ({missing}). "
+                "Open the connector app on the phone and tap Grant Permissions.",
+            )
+            launch_connector_app(self.run_adb)
+
         session = self._session or self.create_session()
         collector = ConnectorCollector(
             run_adb=self.run_adb,
@@ -110,6 +121,7 @@ class ConnectorLifecycleManager:
             "collection": collect_result,
             "merge": merge_result,
             "verification": verification,
+            "permissions": permission_result,
             "supplemental_deleted_recovery": supplemental,
         }
 

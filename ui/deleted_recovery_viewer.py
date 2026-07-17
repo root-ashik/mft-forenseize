@@ -8,6 +8,7 @@ from typing import Dict, List, Optional
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
+    QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -24,7 +25,12 @@ from PySide6.QtWidgets import (
 
 from core.recovery.recovery_engine import source_label
 from core.recovery.recovery_service import FILE_TYPE_FILTERS, DeletedRecoveryService
+from core.reporting.tabular_export import export_rows
+from core.reporting.evidence_export import export_artifact_file
+from core.reporting.view_rows import RECOVERED_COLUMNS, recovered_rows
 from database.case_manager import CaseManager
+from ui.data_export_actions import _load_case_context
+from ui.evidence_export_dialog import DataExportDialog
 from ui.evidence_viewer.preview_panel import PreviewPanel
 from ui.evidence_viewer.query_builder import format_file_size
 
@@ -69,6 +75,9 @@ class DeletedRecoveryViewer(QMainWindow):
         refresh_btn = QPushButton("Refresh")
         refresh_btn.clicked.connect(self.refresh)
         header.addWidget(refresh_btn)
+        export_btn = QPushButton("Export…")
+        export_btn.clicked.connect(self._export_data)
+        header.addWidget(export_btn)
         root.addLayout(header)
 
         controls = QHBoxLayout()
@@ -206,3 +215,98 @@ class DeletedRecoveryViewer(QMainWindow):
             self._reset_preview()
             return
         self.preview.show_record(record)
+
+    def _selected_record(self) -> Optional[Dict]:
+        selected = self.table.selectionModel().selectedRows()
+        if not selected:
+            return None
+        row_index = selected[0].row()
+        if row_index < 0 or row_index >= len(self.filtered_records):
+            return None
+        return self.filtered_records[row_index]
+
+    def _export_data(self) -> None:
+        scopes = [DataExportDialog.SCOPE_CURRENT_VIEW, DataExportDialog.SCOPE_ALL]
+        default_scope = DataExportDialog.SCOPE_CURRENT_VIEW
+        if self._selected_record() is not None:
+            scopes.insert(0, DataExportDialog.SCOPE_SELECTED)
+            default_scope = DataExportDialog.SCOPE_SELECTED
+
+        dialog = DataExportDialog(
+            available_scopes=scopes,
+            default_scope=default_scope,
+            title=f"Export Recovered Files — {self.case_number}",
+            scope_labels={
+                DataExportDialog.SCOPE_SELECTED: "Selected file",
+                DataExportDialog.SCOPE_CURRENT_VIEW: "Current filtered view",
+                DataExportDialog.SCOPE_ALL: "All recovered files",
+            },
+            include_raw=True,
+            parent=self,
+        )
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+
+        scope = dialog.selected_scope()
+        fmt = dialog.selected_format()
+        if scope == DataExportDialog.SCOPE_SELECTED:
+            records = [self._selected_record()] if self._selected_record() else []
+        elif scope == DataExportDialog.SCOPE_ALL:
+            records = list(self.records)
+        else:
+            records = list(self.filtered_records)
+
+        if not records:
+            QMessageBox.information(self, "Export", "Nothing to export for the selected scope.")
+            return
+
+        if fmt == "raw":
+            record = records[0] if records else None
+            if not record:
+                return
+            path, _ = QFileDialog.getSaveFileName(self, "Export Original File", record.get("filename") or "recovered_file")
+            if not path:
+                return
+            try:
+                device_root = self._evidence_root()
+                device_root = device_root.parent if device_root else None
+                export_artifact_file(record, Path(path), device_root=device_root)
+            except Exception as exc:
+                QMessageBox.warning(self, "Export Failed", str(exc))
+                return
+            QMessageBox.information(self, "Export", f"Exported original file to:\n{path}")
+            return
+
+        filter_map = {
+            "csv": "CSV Files (*.csv)",
+            "excel": "Excel Files (*.xlsx)",
+            "pdf": "PDF Files (*.pdf)",
+        }
+        if fmt not in filter_map:
+            QMessageBox.warning(self, "Export", f"Unsupported format: {fmt}")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Recovered Files",
+            f"{self.case_number}_recovered.{fmt if fmt != 'excel' else 'xlsx'}",
+            filter_map[fmt],
+        )
+        if not path:
+            return
+        case_info, integrity = _load_case_context(self.case_number)
+        try:
+            count = export_rows(
+                recovered_rows(records),
+                RECOVERED_COLUMNS,
+                Path(path),
+                fmt,
+                title=f"Recovered Files — {self.case_number}",
+                case_info=case_info,
+                integrity=integrity,
+                sheet_name="Recovered",
+                pdf_columns=RECOVERED_COLUMNS[:6],
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", str(exc))
+            return
+        QMessageBox.information(self, "Export", f"Exported {count:,} row(s) to:\n{path}")

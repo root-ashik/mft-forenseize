@@ -530,6 +530,7 @@ class ConversationViewer(QMainWindow):
         conversation_page_size: int = DEFAULT_CONVERSATION_PAGE_SIZE,
         message_page_size: int = DEFAULT_MESSAGE_PAGE_SIZE,
         focus_conversation_id: Optional[int] = None,
+        focus_app_key: Optional[str] = None,
     ) -> None:
         super().__init__()
         self.case_number = case_number
@@ -538,6 +539,7 @@ class ConversationViewer(QMainWindow):
         self.conversation_page_size = conversation_page_size
         self.message_page_size = message_page_size
         self._pending_focus_conversation_id = focus_conversation_id
+        self._focus_app_key = focus_app_key
 
         self.service = ConversationViewerService(db_path)
         self.evidence_repository = EvidenceRepository(db_path)
@@ -842,6 +844,11 @@ class ConversationViewer(QMainWindow):
             self.app_filter_combo.addItem(label, app.get("app_key"))
         index = self.app_filter_combo.findText(current)
         self.app_filter_combo.setCurrentIndex(index if index >= 0 else 0)
+        if self._focus_app_key:
+            focus_index = self.app_filter_combo.findData(self._focus_app_key)
+            if focus_index >= 0:
+                self.app_filter_combo.setCurrentIndex(focus_index)
+            self._focus_app_key = None
         self.app_filter_combo.blockSignals(False)
 
     def _populate_message_type_filter(self) -> None:

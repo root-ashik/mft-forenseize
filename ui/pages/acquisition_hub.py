@@ -45,13 +45,25 @@ class AcquisitionHubPage(QWidget):
         tab = QWidget()
         lay = QVBoxLayout(tab)
         lay.setSpacing(14)
-        label = "File System Extraction" if filesystem else "Logical Extraction"
-        lay.addWidget(QLabel(f"Start a {label.lower()} from this workspace."))
-        btn = QPushButton(f"Start {label}")
-        btn.setObjectName("primary-btn")
         if filesystem:
+            lay.addWidget(QLabel("Start a file system extraction from this workspace."))
+            btn = QPushButton("Start File System Extraction")
+            btn.setObjectName("primary-btn")
             btn.clicked.connect(self.filesystem_requested.emit)
         else:
+            lay.addWidget(QLabel("Full Device Acquisition collects everything supported on the device:"))
+            details = QLabel(
+                "• Contacts, SMS, and phone call logs\n"
+                "• WhatsApp, Telegram, Signal, Messenger, Instagram\n"
+                "• Browser history, downloads, bookmarks, cookies, and cache\n"
+                "• Media, downloads, documents, system artifacts\n"
+                "• Full storage sweep and deleted-file recovery"
+            )
+            details.setObjectName("muted")
+            details.setWordWrap(True)
+            lay.addWidget(details)
+            btn = QPushButton("Start Full Device Acquisition")
+            btn.setObjectName("primary-btn")
             btn.clicked.connect(self.logical_requested.emit)
         lay.addWidget(btn, alignment=Qt.AlignmentFlag.AlignLeft)
         lay.addStretch()

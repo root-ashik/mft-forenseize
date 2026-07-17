@@ -28,8 +28,11 @@ from core.acquisition.app_inventory import AppInventoryEntry, AppListCategory, l
 from core.applications.app_classifier import FUNCTIONAL_CATEGORIES, category_label, classify_package
 from core.applications.app_icons import default_android_icon_path, icon_cache_path, resolve_icon_path
 from core.applications.app_labels import load_label_sources, resolve_app_label
+from core.reporting.view_rows import APPLICATION_COLUMNS, applications_to_rows
 from database.case_manager import CaseManager
 from database.repositories.installed_application_repository import InstalledApplicationRepository
+from ui.data_export_actions import prompt_and_export_rows
+from ui.evidence_export_dialog import DataExportDialog
 
 
 _INSTALL_CATEGORY_LABELS = {
@@ -94,6 +97,7 @@ class InstalledAppsViewer(QMainWindow):
         self.repo = InstalledApplicationRepository(db_path=db_path)
         self.entries: List[AppInventoryEntry] = []
         self.display_rows: List[AppDisplayRow] = []
+        self._filtered_rows: List[AppDisplayRow] = []
         self.label_lookup: Dict[str, str] = {}
         self.default_icon = QIcon(str(default_android_icon_path()))
         self._icon_worker: Optional[_IconLoaderWorker] = None
@@ -121,6 +125,9 @@ class InstalledAppsViewer(QMainWindow):
         refresh_btn = QPushButton("Refresh")
         refresh_btn.clicked.connect(self.refresh)
         header.addWidget(refresh_btn)
+        export_btn = QPushButton("Export…")
+        export_btn.clicked.connect(self._export_data)
+        header.addWidget(export_btn)
         root.addLayout(header)
 
         controls = QHBoxLayout()
@@ -317,6 +324,7 @@ class InstalledAppsViewer(QMainWindow):
                 continue
             filtered.append(row)
 
+        self._filtered_rows = filtered
         self._render_table(filtered)
 
     def _render_table(self, rows: List[AppDisplayRow]) -> None:
@@ -370,3 +378,41 @@ class InstalledAppsViewer(QMainWindow):
             apk_item = QTableWidgetItem(apk_status)
             apk_item.setTextAlignment(Qt.AlignCenter)
             self.table.setItem(table_row, 6, apk_item)
+
+    def _selected_app(self) -> Optional[AppDisplayRow]:
+        selected = self.table.selectionModel().selectedRows()
+        if not selected:
+            return None
+        row_index = selected[0].row()
+        if row_index < 0 or row_index >= len(self._filtered_rows):
+            return None
+        return self._filtered_rows[row_index]
+
+    def _export_data(self) -> None:
+        scopes = [DataExportDialog.SCOPE_CURRENT_VIEW, DataExportDialog.SCOPE_ALL]
+        default_scope = DataExportDialog.SCOPE_CURRENT_VIEW
+        if self._selected_app() is not None:
+            scopes.insert(0, DataExportDialog.SCOPE_SELECTED)
+            default_scope = DataExportDialog.SCOPE_SELECTED
+
+        prompt_and_export_rows(
+            self,
+            title=f"Export Applications — {self.case_number}",
+            export_basename=f"{self.case_number}_applications",
+            columns=APPLICATION_COLUMNS,
+            scope_providers={
+                DataExportDialog.SCOPE_SELECTED: lambda: applications_to_rows([self._selected_app()] if self._selected_app() else []),
+                DataExportDialog.SCOPE_CURRENT_VIEW: lambda: applications_to_rows(self._filtered_rows),
+                DataExportDialog.SCOPE_ALL: lambda: applications_to_rows(self.display_rows),
+            },
+            available_scopes=scopes,
+            default_scope=default_scope,
+            scope_labels={
+                DataExportDialog.SCOPE_SELECTED: "Selected application",
+                DataExportDialog.SCOPE_CURRENT_VIEW: "Current filtered view",
+                DataExportDialog.SCOPE_ALL: "All applications",
+            },
+            case_number=self.case_number,
+            sheet_name="Applications",
+            pdf_columns=APPLICATION_COLUMNS,
+        )

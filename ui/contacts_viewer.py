@@ -31,7 +31,10 @@ from core.device.calls_loader import (
     summarize_calls,
 )
 from core.device.contacts_loader import DeviceContact, load_device_contacts
+from core.reporting.view_rows import CALL_COLUMNS, CONTACT_COLUMNS, calls_to_rows, contacts_to_rows
 from database.case_manager import CaseManager
+from ui.data_export_actions import prompt_and_export_rows
+from ui.evidence_export_dialog import DataExportDialog
 
 
 def load_contacts_payload(
@@ -67,6 +70,8 @@ class ContactsViewer(QMainWindow):
         self._embedded = embedded
         self.contacts: List[DeviceContact] = []
         self.calls: List[DeviceCall] = []
+        self._filtered_contacts: List[DeviceContact] = []
+        self._selected_contact: Optional[DeviceContact] = None
         self._calls_by_phone: Dict[str, List[DeviceCall]] = {}
 
         if not embedded:
@@ -87,6 +92,9 @@ class ContactsViewer(QMainWindow):
         refresh_btn = QPushButton("Refresh")
         refresh_btn.clicked.connect(self.refresh)
         header.addWidget(refresh_btn)
+        export_btn = QPushButton("Export…")
+        export_btn.clicked.connect(self._export_data)
+        header.addWidget(export_btn)
         root.addLayout(header)
 
         subtitle = QLabel(
@@ -226,6 +234,7 @@ class ContactsViewer(QMainWindow):
             for contact in self.contacts
             if not query or query in contact.search_text()
         ]
+        self._filtered_contacts = rows
         self.summary_label.setText(
             f"Showing {len(rows)} unique contacts · {len(self.calls)} total calls loaded"
         )
@@ -253,10 +262,69 @@ class ContactsViewer(QMainWindow):
             return
         contact = items[0].data(Qt.ItemDataRole.UserRole)
         if isinstance(contact, DeviceContact):
+            self._selected_contact = contact
             self._show_contact_detail(contact)
+
+    def _calls_for_scope(self, scope: str) -> List[DeviceCall]:
+        if scope == DataExportDialog.SCOPE_SELECTED and self._selected_contact:
+            return calls_for_contact(self._selected_contact, self.calls)
+        if scope == DataExportDialog.SCOPE_CURRENT_VIEW:
+            matched: List[DeviceCall] = []
+            seen: set[tuple] = set()
+            for contact in self._filtered_contacts:
+                for call in calls_for_contact(contact, self.calls):
+                    key = (call.number, call.timestamp, call.direction, call.app_key)
+                    if key not in seen:
+                        seen.add(key)
+                        matched.append(call)
+            return matched
+        return list(self.calls)
+
+    def _export_data(self) -> None:
+        scopes = [DataExportDialog.SCOPE_CURRENT_VIEW, DataExportDialog.SCOPE_ALL]
+        default_scope = DataExportDialog.SCOPE_CURRENT_VIEW
+        if self._selected_contact is not None:
+            scopes.insert(0, DataExportDialog.SCOPE_SELECTED)
+            default_scope = DataExportDialog.SCOPE_SELECTED
+
+        def _extra_sheets(scope: str):
+            call_rows = calls_to_rows(self._calls_for_scope(scope))
+            if not call_rows:
+                return []
+            return [("Calls", call_rows, CALL_COLUMNS)]
+
+        prompt_and_export_rows(
+            self,
+            title=f"Export Contacts — {self.case_number}",
+            export_basename=f"{self.case_number}_contacts",
+            columns=CONTACT_COLUMNS,
+            scope_providers={
+                DataExportDialog.SCOPE_SELECTED: lambda: contacts_to_rows(
+                    [self._selected_contact] if self._selected_contact else [],
+                    calls_by_phone=self._calls_by_phone,
+                ),
+                DataExportDialog.SCOPE_CURRENT_VIEW: lambda: contacts_to_rows(
+                    self._filtered_contacts,
+                    calls_by_phone=self._calls_by_phone,
+                ),
+                DataExportDialog.SCOPE_ALL: lambda: contacts_to_rows(self.contacts, calls_by_phone=self._calls_by_phone),
+            },
+            available_scopes=scopes,
+            default_scope=default_scope,
+            scope_labels={
+                DataExportDialog.SCOPE_SELECTED: "Selected contact",
+                DataExportDialog.SCOPE_CURRENT_VIEW: "Current filtered view",
+                DataExportDialog.SCOPE_ALL: "All contacts",
+            },
+            case_number=self.case_number,
+            sheet_name="Contacts",
+            extra_sheets_provider=_extra_sheets,
+            pdf_columns=CONTACT_COLUMNS,
+        )
 
     def _show_contact_detail(self, contact: Optional[DeviceContact]) -> None:
         if contact is None:
+            self._selected_contact = None
             self.profile_title.setText("Select a contact")
             for label in self.stat_labels.values():
                 label.setText(label.text().split(":")[0] + ": —")

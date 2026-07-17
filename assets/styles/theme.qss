@@ -562,6 +562,44 @@ QFrame#workspace-loading-overlay {
     border: none;
 }
 
+QFrame#loading-panel {
+    background-color: #0A2342;
+    border: 1px solid #2A4A72;
+    border-radius: 16px;
+}
+
+QLabel#loading-title {
+    color: #FFFFFF;
+    font-size: 15px;
+    font-weight: 600;
+    background: transparent;
+    padding: 0px 4px;
+}
+
+QLabel#loading-hint {
+    color: #A5B4C7;
+    font-size: 12px;
+    background: transparent;
+    padding: 4px 6px 0px 6px;
+}
+
+QProgressBar#loading-progress {
+    background-color: #03152C;
+    color: #FFFFFF;
+    border: 1px solid #2A4A72;
+    border-radius: 10px;
+    min-height: 22px;
+    max-height: 22px;
+    text-align: center;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QProgressBar#loading-progress::chunk {
+    background-color: #2F6DF6;
+    border-radius: 8px;
+}
+
 QTabWidget#workspace-tabs::pane {
     border: 1px solid #17395C;
     border-radius: 12px;

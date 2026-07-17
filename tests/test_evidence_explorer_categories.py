@@ -63,6 +63,34 @@ class ArtifactCategoryTests(unittest.TestCase):
         kwargs = apply_artifact_scope_to_query_kwargs(scope, {})
         self.assertTrue(kwargs.get("deleted_or_recovered"))
 
+    def test_videos_deleted_source_combines_filters(self) -> None:
+        scope = scope_for_source("videos", "deleted")
+        kwargs = apply_artifact_scope_to_query_kwargs(scope, {})
+        self.assertTrue(kwargs.get("deleted_flag"))
+        self.assertIn("extension_in", kwargs)
+        self.assertIn("category_prefix_in", kwargs)
+
+    def test_deleted_videos_source_filters_by_extension(self) -> None:
+        scope = scope_for_source("deleted", "videos")
+        kwargs = apply_artifact_scope_to_query_kwargs(scope, {})
+        self.assertTrue(kwargs.get("deleted_or_recovered"))
+        self.assertIn("mp4", kwargs["extension_in"])
+
+    def test_deleted_sources_include_all_file_types(self) -> None:
+        counts = {
+            "_deleted_or_recovered_count": 12,
+            "_deleted_images_count": 8,
+            "_deleted_videos_count": 2,
+            "_deleted_documents_count": 1,
+            "_deleted_flag_count": 10,
+            "_recovered_flag_count": 2,
+        }
+        sources = sources_for_category("deleted", category_counts=counts)
+        keys = {source.key for source in sources}
+        self.assertIn("all", keys)
+        self.assertIn("videos", keys)
+        self.assertIn("documents", keys)
+
 
 if __name__ == "__main__":
     unittest.main()

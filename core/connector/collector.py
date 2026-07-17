@@ -13,6 +13,7 @@ from core.connector.lifecycle import is_connector_installed
 from core.connector.models import ConnectorLifecycleRecord, ConnectorSession
 from core.connector.persistence import load_connector_record, save_connector_record
 from core.connector.session import EXPORT_WAIT_TIMEOUT_SECONDS, pair_session, wait_for_connector_export
+from core.device.adb_content_parser import parse_content_query_rows
 from core.evidence.classifier import EvidenceClassifier
 from core.hashing.engine import hash_file_dual
 
@@ -29,24 +30,22 @@ def _pull_file(run_adb: Callable[..., str], remote: str, local: Path, timeout: i
 def _adb_fallback_collect(run_adb: Callable[..., str], timeout: int) -> Dict[str, Any]:
     """Best-effort direct ADB collection when connector export is empty."""
     artifacts: Dict[str, Any] = {}
-    try:
-        contacts = run_adb(["shell", "content", "query", "--uri", "content://com.android.contacts/contacts"], timeout=timeout)
-        if contacts:
-            artifacts["contacts"] = {"status": "partial", "bytes": len(contacts.encode("utf-8"))}
-    except Exception as exc:
-        artifacts["contacts"] = {"status": "error", "error": str(exc)}
-    try:
-        sms = run_adb(["shell", "content", "query", "--uri", "content://sms/inbox"], timeout=timeout)
-        if sms:
-            artifacts["sms"] = {"status": "partial", "bytes": len(sms.encode("utf-8"))}
-    except Exception as exc:
-        artifacts["sms"] = {"status": "error", "error": str(exc)}
-    try:
-        calls = run_adb(["shell", "content", "query", "--uri", "content://call_log/calls"], timeout=timeout)
-        if calls:
-            artifacts["call_logs"] = {"status": "partial", "bytes": len(calls.encode("utf-8"))}
-    except Exception as exc:
-        artifacts["call_logs"] = {"status": "error", "error": str(exc)}
+    queries = {
+        "contacts": "content://com.android.contacts/contacts",
+        "sms": "content://sms/",
+        "call_logs": "content://call_log/calls",
+    }
+    for artifact_type, uri in queries.items():
+        try:
+            raw = run_adb(["shell", "content", "query", "--uri", uri], timeout=timeout) or ""
+            rows = parse_content_query_rows(raw)
+            artifacts[artifact_type] = {
+                "status": "partial" if rows else "empty",
+                "rows": rows,
+                "raw_bytes": len(raw.encode("utf-8")),
+            }
+        except Exception as exc:
+            artifacts[artifact_type] = {"status": "error", "error": str(exc), "rows": []}
     return artifacts
 
 
@@ -122,15 +121,26 @@ class ConnectorCollector:
         else:
             self.log("INFO", "Connector export empty — attempting ADB fallback collection")
             fallback = _adb_fallback_collect(self.run_adb, self.discovery_timeout)
+            payload_map = {
+                "contacts": ("contacts.json", "contacts"),
+                "sms": ("sms.json", "messages"),
+                "call_logs": ("call_logs.json", "calls"),
+            }
             for artifact_type, info in fallback.items():
-                if info.get("status") == "partial":
-                    local_file = self.staging_root / session.session_id / f"{artifact_type}.txt"
-                    local_file.parent.mkdir(parents=True, exist_ok=True)
-                    local_file.write_text(f"connector-fallback-{artifact_type}", encoding="utf-8")
-                    entry = self._register_local_file(local_file, f"connector://{artifact_type}")
-                    if entry:
-                        pulled_files.append(entry)
-                        artifacts_collected.append(artifact_type)
+                rows = info.get("rows") or []
+                if info.get("status") not in {"partial", "empty"} or not rows:
+                    continue
+                filename, key = payload_map.get(artifact_type, (f"{artifact_type}.json", artifact_type))
+                local_file = self.staging_root / session.session_id / filename
+                local_file.parent.mkdir(parents=True, exist_ok=True)
+                local_file.write_text(
+                    json.dumps({key: rows, "count": len(rows), "source": "adb_fallback"}, indent=2),
+                    encoding="utf-8",
+                )
+                entry = self._register_local_file(local_file, f"connector://{artifact_type}")
+                if entry:
+                    pulled_files.append(entry)
+                    artifacts_collected.append(artifact_type)
 
         manifest_path = self.staging_root / session.session_id / "connector_manifest.json"
         manifest_path.parent.mkdir(parents=True, exist_ok=True)

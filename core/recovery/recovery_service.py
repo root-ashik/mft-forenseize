@@ -64,7 +64,7 @@ class DeletedRecoveryService:
         rows = self.repo.filter(
             case_number=case_number,
             device_uid=device_uid,
-            recovered_flag=True,
+            deleted_or_recovered=True,
         )
         if rows:
             return rows

@@ -1,6 +1,7 @@
 package com.mftpro.forensic.connector
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
@@ -9,14 +10,37 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var permissionText: TextView
+    private var permissionRequestAttempted = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { updatePermissionStatus() }
+    ) { _ ->
+        updatePermissionStatus()
+        val stillMissing = PermissionHelper.missingRuntimePermissions(this)
+        if (stillMissing.isEmpty()) {
+            Toast.makeText(this, R.string.permissions_all_granted, Toast.LENGTH_LONG).show()
+            return@registerForActivityResult
+        }
+        val labels = stillMissing.joinToString(", ") { PermissionHelper.permissionLabel(it) }
+        Toast.makeText(
+            this,
+            getString(R.string.permissions_still_missing, labels),
+            Toast.LENGTH_LONG,
+        ).show()
+        val permanentlyDenied = stillMissing.any { permission ->
+            ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED &&
+                !shouldShowRequestPermissionRationale(permission) &&
+                permissionRequestAttempted
+        }
+        if (permanentlyDenied) {
+            Toast.makeText(this, R.string.permissions_open_settings_hint, Toast.LENGTH_LONG).show()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -38,10 +62,19 @@ class MainActivity : AppCompatActivity() {
         val missing = PermissionHelper.missingRuntimePermissions(this)
         if (missing.isEmpty()) {
             permissionText.text = getString(R.string.permissions_all_granted)
-            Toast.makeText(this, R.string.permissions_all_granted, Toast.LENGTH_SHORT).show()
+            statusText.text = getString(R.string.status_ready)
+            Toast.makeText(this, R.string.permissions_all_granted, Toast.LENGTH_LONG).show()
             return
         }
+        val labels = missing.joinToString(", ") { PermissionHelper.permissionLabel(it) }
+        permissionText.text = getString(R.string.permissions_missing, labels)
         statusText.text = getString(R.string.permissions_requesting, missing.size)
+        Toast.makeText(
+            this,
+            getString(R.string.permissions_requesting_toast, labels),
+            Toast.LENGTH_LONG,
+        ).show()
+        permissionRequestAttempted = true
         permissionLauncher.launch(missing.toTypedArray())
     }
 
@@ -61,10 +94,10 @@ class MainActivity : AppCompatActivity() {
             val labels = missing.joinToString(", ") { PermissionHelper.permissionLabel(it) }
             getString(R.string.permissions_missing, labels)
         }
-        if (missing.isEmpty()) {
-            statusText.text = getString(R.string.status_ready)
+        statusText.text = if (missing.isEmpty()) {
+            getString(R.string.status_ready)
         } else {
-            statusText.text = getString(R.string.status_permissions_needed)
+            getString(R.string.status_permissions_needed)
         }
     }
 }

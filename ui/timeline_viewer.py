@@ -20,7 +20,7 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -45,10 +45,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.reporting.tabular_export import export_rows
+from core.reporting.view_rows import TIMELINE_COLUMNS, timeline_to_row
 from core.timeline.engine import TimelineEngine
 from core.utils.logger import get_logger
 from database.case_manager import load_case
 from database.repositories.evidence_repository import EvidenceRepository
+from ui.data_export_actions import _load_case_context
+from ui.evidence_export_dialog import DataExportDialog
 from ui.evidence_viewer import EvidenceViewer, resolve_date_range
 
 logger = get_logger(__name__)
@@ -282,13 +286,9 @@ class TimelineViewer(QMainWindow):
         title_row.addLayout(title_block)
         title_row.addStretch()
 
-        self.export_csv_btn = QPushButton("Export CSV")
-        self.export_csv_btn.clicked.connect(lambda: self._export("csv"))
-        title_row.addWidget(self.export_csv_btn)
-
-        self.export_json_btn = QPushButton("Export JSON")
-        self.export_json_btn.clicked.connect(lambda: self._export("json"))
-        title_row.addWidget(self.export_json_btn)
+        self.export_btn = QPushButton("Export…")
+        self.export_btn.clicked.connect(self._export_data)
+        title_row.addWidget(self.export_btn)
 
         self.refresh_btn = QPushButton("Refresh")
         self.refresh_btn.clicked.connect(self.refresh)
@@ -736,33 +736,117 @@ class TimelineViewer(QMainWindow):
 
     # -- export -----------------------------------------------------------
 
-    def _export(self, fmt: str) -> None:
-        if not self.case_number:
-            QMessageBox.warning(self, "No Case Selected", "Open a case before exporting the timeline.")
-            return
+    def _selected_event(self) -> Optional[Dict[str, Any]]:
+        selected_rows = self.table.selectionModel().selectedRows()
+        if not selected_rows:
+            return None
+        row_index = selected_rows[0].row()
+        if row_index < 0 or row_index >= len(self.filtered_records):
+            return None
+        return self.filtered_records[row_index]
 
-        default_name = f"{self.case_number}_timeline.{fmt}"
-        file_filter = "CSV Files (*.csv)" if fmt == "csv" else "JSON Files (*.json)"
-        path_text, _selected_filter = QFileDialog.getSaveFileName(self, f"Export Timeline as {fmt.upper()}", default_name, file_filter)
-        if not path_text:
-            return
-
-        query_kwargs = self._current_query_kwargs()
+    def _collect_events(self, *, filtered: bool) -> List[Dict[str, Any]]:
+        if filtered:
+            query_kwargs = self._current_query_kwargs()
+        else:
+            query_kwargs = {}
         events = self.timeline_engine.iter_events(
             case_number=self.case_number,
             device_uid=self.device_uid,
             batch_size=EXPORT_BATCH_SIZE,
             **query_kwargs,
         )
+        return [timeline_to_row(event) for event in events]
+
+    def _export_data(self) -> None:
+        if not self.case_number:
+            QMessageBox.warning(self, "No Case Selected", "Open a case before exporting the timeline.")
+            return
+
+        scopes = [DataExportDialog.SCOPE_CURRENT_VIEW, DataExportDialog.SCOPE_ALL]
+        default_scope = DataExportDialog.SCOPE_CURRENT_VIEW
+        if self._selected_event() is not None:
+            scopes.insert(0, DataExportDialog.SCOPE_SELECTED)
+            default_scope = DataExportDialog.SCOPE_SELECTED
+
+        dialog = DataExportDialog(
+            available_scopes=scopes,
+            default_scope=default_scope,
+            title="Export Timeline",
+            scope_labels={
+                DataExportDialog.SCOPE_SELECTED: "Selected event",
+                DataExportDialog.SCOPE_CURRENT_VIEW: "Current filtered view",
+                DataExportDialog.SCOPE_ALL: "All timeline events",
+            },
+            include_raw=False,
+            extra_formats=[("json", "json")],
+            parent=self,
+        )
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+
+        scope = dialog.selected_scope()
+        fmt = dialog.selected_format()
+        if scope == DataExportDialog.SCOPE_SELECTED:
+            rows = [timeline_to_row(self._selected_event())] if self._selected_event() else []
+        elif scope == DataExportDialog.SCOPE_CURRENT_VIEW:
+            rows = self._collect_events(filtered=True)
+        else:
+            rows = self._collect_events(filtered=False)
+
+        if not rows:
+            QMessageBox.information(self, "Export", "Nothing to export for the selected scope.")
+            return
+
+        default_name = f"{self.case_number}_timeline.{fmt if fmt != 'excel' else 'xlsx'}"
+        filter_map = {
+            "csv": "CSV Files (*.csv)",
+            "excel": "Excel Files (*.xlsx)",
+            "pdf": "PDF Files (*.pdf)",
+            "json": "JSON Files (*.json)",
+        }
+        path_text, _selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Export Timeline",
+            default_name,
+            filter_map.get(fmt, "All Files (*.*)"),
+        )
+        if not path_text:
+            return
+
+        path = Path(path_text)
         try:
-            path = Path(path_text)
-            if fmt == "csv":
-                count = export_events_to_csv(events, path)
-            else:
+            if fmt == "json":
+                if scope == DataExportDialog.SCOPE_SELECTED and self._selected_event():
+                    events: Iterable[Dict[str, Any]] = [self._selected_event()]
+                else:
+                    query_kwargs = self._current_query_kwargs() if scope == DataExportDialog.SCOPE_CURRENT_VIEW else {}
+                    events = self.timeline_engine.iter_events(
+                        case_number=self.case_number,
+                        device_uid=self.device_uid,
+                        batch_size=EXPORT_BATCH_SIZE,
+                        **query_kwargs,
+                    )
                 count = export_events_to_json(events, path)
+            else:
+                case_info, integrity = _load_case_context(self.case_number)
+                count = export_rows(
+                    rows,
+                    TIMELINE_COLUMNS,
+                    path,
+                    fmt,
+                    title=f"Timeline Export — {self.case_number}",
+                    case_info=case_info,
+                    integrity=integrity,
+                    sheet_name="Timeline",
+                    pdf_columns=TIMELINE_COLUMNS[:7],
+                )
         except OSError as exc:
             logger.exception("Timeline export failed")
             QMessageBox.critical(self, "Export Failed", f"Could not write export file: {exc}")
             return
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", str(exc))
+            return
 
-        QMessageBox.information(self, "Export Complete", f"Exported {count} event(s) to {path_text}.")
+        QMessageBox.information(self, "Export Complete", f"Exported {count:,} event(s) to {path_text}.")

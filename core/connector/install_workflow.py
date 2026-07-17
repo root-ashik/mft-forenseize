@@ -17,23 +17,40 @@ INSTALL_POLL_INTERVAL = 0.5
 
 
 def launch_connector_app(run_adb: Callable[..., str], timeout: int = 15) -> Dict[str, Any]:
-    """Best-effort launch of the connector companion app."""
+    """Bring the connector companion app to the foreground on the phone."""
     try:
         run_adb(
             [
                 "shell",
-                "monkey",
-                "-p",
-                CONNECTOR_PACKAGE,
+                "am",
+                "start",
+                "-n",
+                f"{CONNECTOR_PACKAGE}/.MainActivity",
+                "-a",
+                "android.intent.action.MAIN",
                 "-c",
                 "android.intent.category.LAUNCHER",
-                "1",
             ],
             timeout=timeout,
         )
         return {"status": "success"}
-    except Exception as exc:
-        return {"status": "error", "error": str(exc)}
+    except Exception:
+        try:
+            run_adb(
+                [
+                    "shell",
+                    "monkey",
+                    "-p",
+                    CONNECTOR_PACKAGE,
+                    "-c",
+                    "android.intent.category.LAUNCHER",
+                    "1",
+                ],
+                timeout=timeout,
+            )
+            return {"status": "success", "method": "monkey"}
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
 
 
 def wait_for_handshake(
@@ -87,7 +104,7 @@ def run_connector_install_workflow(
     log: Optional[Callable[[str, str], None]] = None,
     handshake_timeout: int = HANDSHAKE_TIMEOUT_SECONDS,
 ) -> Dict[str, Any]:
-    """Install APK, confirm on device, launch app, and complete handshake."""
+    """Install APK, launch the app, and defer export until acquisition (after permissions)."""
     _log = log or (lambda level, msg: None)
     timings: Dict[str, float] = {}
     workflow_start = perf_counter()
@@ -101,19 +118,15 @@ def run_connector_install_workflow(
         }
 
     if is_connector_installed(run_adb):
-        handshake = wait_for_handshake(
-            run_adb,
-            case_number=case_number,
-            device_id=device_id,
-            timeout_seconds=handshake_timeout,
-            log=_log,
-        )
-        timings["handshake_seconds"] = handshake.get("handshake_seconds", 0.0)
+        launch_result = launch_connector_app(run_adb)
+        timings["launch_seconds"] = round(perf_counter() - workflow_start, 3)
         return {
             "status": "already_installed",
             "version": get_connector_version(run_adb),
             "apk_available": True,
-            "handshake": handshake,
+            "launch": launch_result,
+            "needs_permissions": True,
+            "handshake": {"status": "deferred", "paired": False},
             "timings": timings,
         }
 
@@ -132,35 +145,15 @@ def run_connector_install_workflow(
     launch_start = perf_counter()
     launch_result = launch_connector_app(run_adb)
     timings["launch_seconds"] = round(perf_counter() - launch_start, 3)
-
-    handshake = wait_for_handshake(
-        run_adb,
-        case_number=case_number,
-        device_id=device_id,
-        timeout_seconds=handshake_timeout,
-        log=_log,
-    )
-    timings["handshake_seconds"] = handshake.get("handshake_seconds", 0.0)
     timings["total_seconds"] = round(perf_counter() - workflow_start, 3)
-
-    if handshake.get("status") == "timeout":
-        _log("WARNING", "Connector handshake timed out — investigator may retry or skip")
-        return {
-            "status": "timeout",
-            "error": handshake.get("error", "handshake timeout"),
-            "version": install_result.get("version", ""),
-            "apk_available": True,
-            "handshake": handshake,
-            "launch": launch_result,
-            "timings": timings,
-        }
 
     return {
         "status": "success",
         "version": install_result.get("version", ""),
         "apk_available": True,
-        "handshake": handshake,
         "launch": launch_result,
+        "needs_permissions": True,
+        "handshake": {"status": "deferred", "paired": False},
         "timings": timings,
         "installed_at": datetime.now().isoformat(),
     }

@@ -70,16 +70,19 @@ class BrowserCollector(BaseCollector):
                 self.ctx.evidence_root / target.evidence_subfolder / package_name / target.key.replace(".", "_")
             )
             try:
-                if not self._discover_remote_files(remote_path):
-                    continue
-                self.ctx.diagnostic("INFO", f"{self.label}: attempting pull -> {remote_path}")
-                before_count = len(self.ctx.evidence_index)
-                if self._pull_remote_path(
-                    remote_path,
-                    local_staging,
-                    stage_label=target.label,
-                    source_hint=f"{package_name}:{remote_path}",
-                ) and len(self.ctx.evidence_index) > before_count:
+                discovered = self._discover_remote_files(remote_path)
+                if discovered:
+                    self.ctx.diagnostic("INFO", f"{self.label}: attempting pull -> {remote_path}")
+                    before_count = len(self.ctx.evidence_index)
+                    if self._pull_remote_path(
+                        remote_path,
+                        local_staging,
+                        stage_label=target.label,
+                        source_hint=f"{package_name}:{remote_path}",
+                    ) and len(self.ctx.evidence_index) > before_count:
+                        pulled_any = True
+                        continue
+                if self._pull_via_run_as(remote_path, package_name, local_staging, target.label):
                     pulled_any = True
             except Exception as exc:
                 errors.append(f"{remote_path}: {exc}")
@@ -87,6 +90,42 @@ class BrowserCollector(BaseCollector):
         if pulled_any:
             return {"status": "success", "evidence_subfolder": target.evidence_subfolder, "errors": errors}
         return {"status": "inaccessible", "evidence_subfolder": target.evidence_subfolder, "errors": errors}
+
+    def _pull_via_run_as(self, remote_path: str, package_name: str, local_staging: Path, label: str) -> bool:
+        prefix = f"/data/data/{package_name}/"
+        if not remote_path.startswith(prefix):
+            return False
+        relative_path = remote_path[len(prefix) :]
+        if not relative_path:
+            return False
+        try:
+            from core.adb_manager import adb_manager
+            from core.recovery.sandbox_recovery import pull_sandbox_file
+
+            adb_path = adb_manager.adb_path
+            if not adb_path:
+                return False
+            safe_name = relative_path.replace("/", "_")
+            destination = local_staging / safe_name
+            self.ctx.diagnostic("INFO", f"{self.label}: run-as fallback -> {relative_path}")
+            if not pull_sandbox_file(
+                adb_path=adb_path,
+                package_name=package_name,
+                relative_path=relative_path,
+                destination=destination,
+            ):
+                return False
+            self._append_evidence_index_entry(
+                destination,
+                label,
+                "browser",
+                destination.name,
+                source_path=remote_path,
+            )
+            return True
+        except Exception as exc:
+            self.ctx.diagnostic("WARNING", f"{self.label} run-as fallback failed for {remote_path}: {exc}")
+            return False
 
     def _write_discovery_summary(self, discovery: Dict[str, Any]) -> Path:
         summary_path = self.ctx.evidence_root / f"{self.browser_config.app_key}_acquisition.json"

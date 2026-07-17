@@ -63,6 +63,27 @@ _IMAGE_EXTENSIONS = tuple(sorted(EvidenceExtensions.IMAGE))
 _VIDEO_EXTENSIONS = tuple(sorted(EvidenceExtensions.VIDEO))
 _AUDIO_EXTENSIONS = tuple(sorted(EvidenceExtensions.AUDIO))
 _DOCUMENT_EXTENSIONS = tuple(sorted(EvidenceExtensions.DOCUMENT | EvidenceExtensions.TEXT | EvidenceExtensions.APK))
+_DATABASE_EXTENSIONS = tuple(sorted(EvidenceExtensions.DATABASE))
+
+_DELETED_TYPE_SOURCES: Tuple[Tuple[str, str, str], ...] = (
+    ("all", "All Files", "📁"),
+    ("images", "Images", "🖼"),
+    ("videos", "Videos", "🎥"),
+    ("audio", "Audio", "🎵"),
+    ("documents", "Documents", "📄"),
+    ("databases", "Databases", "🗄"),
+)
+
+
+def deleted_type_extension_groups() -> Dict[str, Tuple[str, ...]]:
+    """Extension groups used for Deleted & Recovered file-type sub-sources."""
+    return {
+        "images": _IMAGE_EXTENSIONS,
+        "videos": _VIDEO_EXTENSIONS,
+        "audio": _AUDIO_EXTENSIONS,
+        "documents": _DOCUMENT_EXTENSIONS,
+        "databases": _DATABASE_EXTENSIONS,
+    }
 
 
 def _sum_matching(category_counts: Dict[str, int], predicate) -> int:
@@ -208,7 +229,40 @@ def scope_for_source(category_key: str, source_key: str) -> Dict[str, Any]:
             "artifact_category": category_key,
             "source_key": source_key,
         }
+    if category_key == "deleted":
+        base = {"scope": "artifact_category", "artifact_category": "deleted"}
+        if source_key == "deleted":
+            return {**base, "status_flags": ["deleted"], "source_key": source_key}
+        if source_key == "recovered":
+            return {**base, "status_flags": ["recovered"], "source_key": source_key}
+        type_map = {
+            "images": _IMAGE_EXTENSIONS,
+            "videos": _VIDEO_EXTENSIONS,
+            "audio": _AUDIO_EXTENSIONS,
+            "documents": _DOCUMENT_EXTENSIONS,
+            "databases": _DATABASE_EXTENSIONS,
+        }
+        if source_key in type_map:
+            return {
+                **base,
+                "status_flags": ["deleted", "recovered"],
+                "extension_in": list(type_map[source_key]),
+                "source_key": source_key,
+            }
+        return scope_for_investigation_category(category_key)
     if category_key in {"images", "videos", "audio", "documents"} and source_key != "all":
+        if source_key == "deleted":
+            return {
+                "scope": "artifact_category",
+                "artifact_category": category_key,
+                "status_flags": ["deleted"],
+            }
+        if source_key == "recovered":
+            return {
+                "scope": "artifact_category",
+                "artifact_category": category_key,
+                "status_flags": ["recovered"],
+            }
         prefix_map = {
             "whatsapp": "WhatsApp",
             "telegram": "Telegram",
@@ -341,6 +395,36 @@ def sources_for_category(
             sources.append(ArtifactSource("phone", "Phone Calls", "📞", scope_for_investigation_category(category_key), count))
         return sources
 
+    if category_key == "deleted":
+        total_count = category_counts.get("_deleted_or_recovered_count", 0)
+        if not total_count:
+            total_count = category_counts.get("_deleted_flag_count", 0) + category_counts.get(
+                "_recovered_flag_count", 0
+            )
+        for key, label, icon in _DELETED_TYPE_SOURCES:
+            if key == "all":
+                count = total_count
+            else:
+                count = category_counts.get(f"_deleted_{key}_count", 0)
+            if count == 0 and key != "all":
+                continue
+            scope = (
+                scope_for_investigation_category(category_key)
+                if key == "all"
+                else scope_for_source(category_key, key)
+            )
+            sources.append(ArtifactSource(key=key, label=label, icon=icon, scope=scope, count=count))
+
+        deleted_scope = {"scope": "artifact_category", "artifact_category": "deleted", "status_flags": ["deleted"]}
+        recovered_scope = {"scope": "artifact_category", "artifact_category": "deleted", "status_flags": ["recovered"]}
+        deleted_count = category_counts.get("_deleted_flag_count", 0)
+        recovered_count = category_counts.get("_recovered_flag_count", 0)
+        if deleted_count:
+            sources.append(ArtifactSource("deleted", "Deleted Only", "🗑", deleted_scope, deleted_count))
+        if recovered_count:
+            sources.append(ArtifactSource("recovered", "Recovered Only", "♻", recovered_scope, recovered_count))
+        return sources
+
     return sources
 
 
@@ -368,7 +452,6 @@ def apply_artifact_scope_to_query_kwargs(
             result["deleted_flag"] = True
         elif "recovered" in flags:
             result["recovered_flag"] = True
-        return result
 
     if scope.get("category"):
         result["category"] = scope["category"]
@@ -386,7 +469,7 @@ def apply_artifact_scope_to_query_kwargs(
         result["category_prefix_in"] = ["WhatsApp", "Telegram", "Signal", "Messenger", "Instagram", "SMS"]
         return result
     if artifact_category == "calls":
-        result["category_prefix_in"] = ["Call", "WhatsApp", "Telegram", "Signal"]
+        result["category_in"] = ["Call Logs"]
         return result
     if artifact_category == "contacts":
         result["category_in"] = ["Contacts"]
@@ -422,6 +505,15 @@ def apply_artifact_scope_to_query_kwargs(
         return result
     if artifact_category == "system":
         result["category_prefix_in"] = ["Device", "Logs", "Accounts", "Hashes"]
+        return result
+    if artifact_category == "deleted":
+        if not any(result.get(key) for key in ("deleted_or_recovered", "deleted_flag", "recovered_flag")):
+            result["deleted_or_recovered"] = True
+        if scope.get("extension_in"):
+            result["extension_in"] = list(scope["extension_in"])
+        return result
+
+    if any(result.get(key) for key in ("deleted_or_recovered", "deleted_flag", "recovered_flag")):
         return result
 
     return result

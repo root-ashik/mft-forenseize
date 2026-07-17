@@ -5,12 +5,12 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from core.device.adb_content_parser import load_json_list, parse_content_query_rows
 from core.device.contacts_loader import DeviceContact
+from core.device.timestamp_utils import format_epoch_timestamp
 from database.mft_database import MFTDatabase, get_db
 
 _CALL_TYPE_LABELS = {
@@ -54,18 +54,7 @@ def phones_match(left: str, right: str) -> bool:
 
 
 def _format_timestamp(value: object) -> str:
-    if value is None:
-        return "—"
-    if isinstance(value, (int, float)):
-        try:
-            millis = int(value)
-            if millis > 10_000_000_000:
-                millis //= 1000
-            return datetime.utcfromtimestamp(millis).strftime("%Y-%m-%d %H:%M:%S")
-        except (ValueError, OSError):
-            return str(value)
-    text = str(value).strip()
-    return text or "—"
+    return format_epoch_timestamp(value, utc=True)
 
 
 def _direction_label(value: object) -> str:
@@ -140,7 +129,19 @@ def _load_device_call_logs(evidence_root: Path) -> List[DeviceCall]:
     if connector_root.exists():
         for json_file in connector_root.rglob("call_logs.json"):
             calls.extend(_from_connector_calls(json_file))
-    return calls
+    return _dedupe_phone_calls(calls)
+
+
+def _dedupe_phone_calls(calls: List[DeviceCall]) -> List[DeviceCall]:
+    seen: set[str] = set()
+    unique: List[DeviceCall] = []
+    for call in calls:
+        key = f"{call.timestamp}|{call.number}|{call.direction}|{call.duration_seconds}"
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(call)
+    return unique
 
 
 def _load_app_calls(
@@ -206,6 +207,49 @@ def _load_app_calls(
     return calls
 
 
+def load_phone_call_logs(evidence_root: Path) -> List[DeviceCall]:
+    """Load native device call history (cellular SIM / dialer)."""
+    return _load_device_call_logs(evidence_root)
+
+
+def load_messaging_app_calls(
+    evidence_root: Path,
+    *,
+    case_number: str,
+    device_uid: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> List[DeviceCall]:
+    """Load VoIP calls parsed from messaging apps (WhatsApp, Telegram, etc.)."""
+    return _load_app_calls(case_number, device_uid, evidence_root, db_path=db_path)
+
+
+def load_calls_for_app(
+    evidence_root: Path,
+    *,
+    case_number: str,
+    device_uid: Optional[str] = None,
+    app_key: str,
+    db_path: Optional[str] = None,
+) -> List[DeviceCall]:
+    """Load call logs for one source (phone, whatsapp, telegram, …)."""
+    if app_key in {"phone", "device"}:
+        return load_phone_call_logs(evidence_root)
+    if app_key == "all":
+        return load_contact_calls(
+            evidence_root,
+            case_number=case_number,
+            device_uid=device_uid,
+            db_path=db_path,
+        )
+    calls = load_messaging_app_calls(
+        evidence_root,
+        case_number=case_number,
+        device_uid=device_uid,
+        db_path=db_path,
+    )
+    return [call for call in calls if call.app_key == app_key]
+
+
 def load_contact_calls(
     evidence_root: Path,
     *,
@@ -214,9 +258,14 @@ def load_contact_calls(
     db_path: Optional[str] = None,
 ) -> List[DeviceCall]:
     """Load device and messaging-app calls for contact correlation."""
-    calls = _load_device_call_logs(evidence_root)
+    calls = load_phone_call_logs(evidence_root)
     if case_number:
-        calls.extend(_load_app_calls(case_number, device_uid, evidence_root, db_path=db_path))
+        calls.extend(load_messaging_app_calls(
+            evidence_root,
+            case_number=case_number,
+            device_uid=device_uid,
+            db_path=db_path,
+        ))
     return calls
 
 

@@ -7,10 +7,34 @@ from pathlib import Path
 from typing import Callable, Dict, Optional
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, QSize, Qt
-from PySide6.QtGui import QIcon, QImage, QPixmap
+from PySide6.QtGui import QIcon, QImage, QImageReader, QPixmap
 
 from core.evidence.classifier import EvidenceClassifier
 from ui.evidence_viewer.constants import THUMBNAIL_SIZE
+
+
+def _looks_like_image(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size < 12:
+            return False
+        header = path.read_bytes()[:12]
+        if header.startswith(b"\x89PNG\r\n\x1a\n"):
+            return True
+        if header[:3] == b"\xff\xd8\xff":
+            return True
+        if header[:6] in {b"GIF87a", b"GIF89a"}:
+            return True
+        if header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+            return True
+        return False
+    except OSError:
+        return False
+
+
+def _load_image(path: Path) -> QImage:
+    reader = QImageReader(str(path))
+    reader.setAutoTransform(True)
+    return reader.read()
 
 
 class ThumbnailSignals(QObject):
@@ -33,20 +57,23 @@ class ThumbnailTask(QRunnable):
 
     def run(self) -> None:
         try:
-            if self.cache_path.exists():
-                pixmap = QPixmap(str(self.cache_path))
-                if not pixmap.isNull():
-                    self.signals.ready.emit(self.evidence_id, QIcon(pixmap))
-                    return
+            if self.cache_path.exists() and self.cache_path.stat().st_size > 0:
+                image = _load_image(self.cache_path)
+                if not image.isNull():
+                    pixmap = QPixmap.fromImage(image).scaled(
+                        THUMBNAIL_SIZE,
+                        THUMBNAIL_SIZE,
+                        Qt.KeepAspectRatio,
+                        Qt.SmoothTransformation,
+                    )
+                    if not pixmap.isNull():
+                        self.signals.ready.emit(self.evidence_id, QIcon(pixmap))
+                        return
 
-            if not self.file_path.exists():
+            if not self.file_path.exists() or not _looks_like_image(self.file_path):
                 return
 
-            kind = EvidenceClassifier.detect_file_kind(self.file_path)
-            if kind.lower() != "image":
-                return
-
-            image = QImage(str(self.file_path))
+            image = _load_image(self.file_path)
             if image.isNull():
                 return
 

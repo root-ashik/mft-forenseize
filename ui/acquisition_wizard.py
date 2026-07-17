@@ -342,8 +342,8 @@ class AcquisitionWizard(QDialog):
         self.connector_retry_btn.hide()
         self.connector_open_btn = QPushButton("Open on Phone")
         self.connector_open_btn.clicked.connect(self._on_connector_open_on_phone)
-        self.connector_permissions_btn = QPushButton("Check Permissions")
-        self.connector_permissions_btn.clicked.connect(self._refresh_connector_permission_status)
+        self.connector_permissions_btn = QPushButton("Grant Permissions on Phone")
+        self.connector_permissions_btn.clicked.connect(self._on_connector_grant_permissions)
         self.connector_cancel_btn = QPushButton("Close")
         self.connector_cancel_btn.clicked.connect(self.reject)
         self.connector_cancel_btn.hide()
@@ -417,6 +417,18 @@ class AcquisitionWizard(QDialog):
             self.connector_status.setText(
                 "Connector opened on phone. Tap Grant Permissions and allow each prompt."
             )
+
+    def _on_connector_grant_permissions(self) -> None:
+        if not self.manager.connector_is_installed():
+            self.connector_status.setText("Connector is not installed on the device.")
+            return
+        result = self.manager.launch_connector_app()
+        if result.get("status") != "success":
+            self.connector_status.setText(
+                f"Could not open connector on phone: {result.get('error', 'unknown')}"
+            )
+            return
+        self._refresh_connector_permission_status()
 
     def _refresh_connector_permission_status(self) -> None:
         if not self.manager.connector_is_installed():
@@ -529,6 +541,8 @@ class AcquisitionWizard(QDialog):
 
             if status in {"success", "already_installed"}:
                 version = result.get("version", "")
+                launch_seconds = (result.get("timings") or {}).get("launch_seconds")
+                timing_note = f" (launch {launch_seconds}s)" if launch_seconds is not None else ""
                 base_status = (
                     f"Installed successfully{f' (v{version})' if version else ''}{timing_note}."
                 )

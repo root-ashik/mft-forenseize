@@ -106,6 +106,19 @@ class BuildEvidenceQueryKwargsTests(unittest.TestCase):
             },
         )
 
+    def test_deleted_scope_ignores_leftover_images_category_filter(self) -> None:
+        scope = {"scope": "artifact_category", "artifact_category": "deleted", "status_flags": ["deleted", "recovered"]}
+        kwargs = build_evidence_query_kwargs(category_filter="Images", scope=scope)
+        self.assertTrue(kwargs.get("deleted_or_recovered"))
+        self.assertNotIn("extension_in", kwargs)
+
+    def test_deleted_scope_honours_explicit_file_type_filter(self) -> None:
+        scope = {"scope": "artifact_category", "artifact_category": "deleted", "status_flags": ["deleted", "recovered"]}
+        kwargs = build_evidence_query_kwargs(file_type_filter="Video", scope=scope)
+        self.assertTrue(kwargs.get("deleted_or_recovered"))
+        self.assertIn("extension_in", kwargs)
+        self.assertIn("mp4", kwargs["extension_in"])
+
 
 class ScopeLabelAndSummaryTests(unittest.TestCase):
     def test_scope_label_variants(self) -> None:

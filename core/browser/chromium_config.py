@@ -54,10 +54,17 @@ def chromium_artifact_targets(storage_root: str, package: BrowserPackageConfig) 
         f"/data/data/{pkg}/cache",
         f"/data/data/{pkg}/app_chrome/Default/Cache",
         f"/data/data/{pkg}/app_defaultprofile/Default/Cache",
+        f"{root}/Android/data/{pkg}/cache",
+        f"{root}/Android/data/{pkg}/files",
     )
     extension_paths = (
         f"/data/data/{pkg}/app_chrome/Default/Extensions",
         f"/data/data/{pkg}/app_defaultprofile/Default/Extensions",
+    )
+    scoped_paths = (
+        f"{root}/Android/data/{pkg}",
+        f"{root}/Android/data/{pkg}/files",
+        f"{root}/Android/data/{pkg}/cache",
     )
 
     return [
@@ -90,6 +97,12 @@ def chromium_artifact_targets(storage_root: str, package: BrowserPackageConfig) 
             label=f"{package.display_name} Login Database (acquire only)",
             remote_paths=tuple(f"{base}/Login Data" for base in profile_roots),
             evidence_subfolder=f"{package.app_key}_databases",
+        ),
+        BrowserArtifactTarget(
+            key=f"{pkg}.scoped_storage",
+            label=f"{package.display_name} Scoped Storage",
+            remote_paths=scoped_paths,
+            evidence_subfolder=f"{package.app_key}_documents",
         ),
     ]
 

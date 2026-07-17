@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from core.hashing.case_integrity import compute_case_integrity, merge_integrity_into_case_json, read_integrity_from_case_json
 from database.mft_database import get_db
 
 
@@ -15,6 +16,43 @@ class CaseManager:
 
     def _case_dir(self, case_number: str) -> Path:
         return self.cases_root / case_number
+
+    def _case_file(self, case_number: str) -> Path:
+        return self._case_dir(case_number) / "case.json"
+
+    def read_case_json(self, case_number: str) -> Dict[str, str]:
+        case_file = self._case_file(case_number)
+        if not case_file.exists():
+            return {}
+        try:
+            payload = json.loads(case_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    def get_case_integrity(self, case_number: str) -> Dict[str, str]:
+        return read_integrity_from_case_json(self._case_file(case_number))
+
+    def refresh_case_integrity(
+        self,
+        case_number: str,
+        *,
+        device_uid: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """Recompute and persist aggregate case MD5/SHA-1 from the evidence inventory."""
+        integrity = compute_case_integrity(case_number, device_uid=device_uid)
+        payload = merge_integrity_into_case_json(self._case_file(case_number), integrity)
+        case_row = self.load_case(case_number)
+        if case_row:
+            self.add_custody_event(
+                case_id=int(case_row["case_id"]),
+                event_type="Case Integrity Updated",
+                event_message=(
+                    f"Case MD5={integrity.get('case_md5')} SHA-1={integrity.get('case_sha1')} "
+                    f"({integrity.get('evidence_count', 0)} evidence file(s))"
+                ),
+            )
+        return dict(payload.get("integrity") or integrity)
 
     def create_case(self, case_data: Dict[str, str]) -> Dict[str, str]:
         case_number = (case_data.get("case_number") or "").strip()

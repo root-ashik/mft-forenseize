@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from core.device.adb_content_parser import load_json_list, parse_content_query_rows
+from core.device.timestamp_utils import format_epoch_timestamp
+from core.device.timestamp_utils import format_epoch_timestamp
 
 _SMS_TYPE_LABELS = {
     "1": "Inbox",
@@ -34,17 +35,7 @@ class DeviceMessage:
 
 
 def _format_timestamp(raw: str) -> str:
-    if not raw:
-        return "—"
-    try:
-        millis = int(raw)
-        if millis > 1_000_000_000_000:
-            millis //= 1000
-        elif millis < 1_000_000_000:
-            millis *= 1000
-        return datetime.fromtimestamp(millis / 1000).strftime("%Y-%m-%d %H:%M:%S")
-    except (TypeError, ValueError):
-        return raw
+    return format_epoch_timestamp(raw)
 
 
 def _normalize_sms_row(row: Dict[str, str], source: str) -> Optional[DeviceMessage]:

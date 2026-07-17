@@ -14,7 +14,7 @@ from core.acquisition.scheduler import (
 )
 from core.acquisition.workflow.chat_investigation_workflow import run_chat_investigation_workflow
 from core.connector.apk_check import connector_apk_status, is_connector_apk_available
-from core.connector.install_workflow import HANDSHAKE_TIMEOUT_SECONDS, run_connector_install_workflow
+from core.connector.install_workflow import run_connector_install_workflow
 from core.connector.verification import verify_connector_export
 from core.extraction_manager import ExtractionManager
 
@@ -40,14 +40,14 @@ class ConnectorInstallWorkflowTests(unittest.TestCase):
         self.assertEqual(result["status"], "error")
         self.assertFalse(result.get("apk_available"))
 
-    def test_handshake_timeout_logged(self) -> None:
+    def test_already_installed_defers_export(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             device_root = Path(tmp)
             with patch("core.connector.install_workflow.is_connector_apk_available", return_value=True):
                 with patch("core.connector.install_workflow.is_connector_installed", return_value=True):
                     with patch(
-                        "core.connector.install_workflow.wait_for_handshake",
-                        return_value={"status": "timeout", "handshake_seconds": HANDSHAKE_TIMEOUT_SECONDS},
+                        "core.connector.install_workflow.launch_connector_app",
+                        return_value={"status": "success"},
                     ):
                         result = run_connector_install_workflow(
                             MagicMock(),
@@ -56,7 +56,8 @@ class ConnectorInstallWorkflowTests(unittest.TestCase):
                             device_id="dev1",
                         )
             self.assertEqual(result["status"], "already_installed")
-            self.assertEqual(result["handshake"]["status"], "timeout")
+            self.assertEqual(result["handshake"]["status"], "deferred")
+            self.assertTrue(result.get("needs_permissions"))
 
 
 class ConnectorExportVerificationTests(unittest.TestCase):

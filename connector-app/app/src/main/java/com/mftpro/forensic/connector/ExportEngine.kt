@@ -115,6 +115,12 @@ class ExportEngine(private val context: Context) {
 
     private fun collectSms(): JSONObject {
         val rows = JSONArray()
+        if (!PermissionHelper.hasPermission(context, android.Manifest.permission.READ_SMS)) {
+            return JSONObject()
+                .put("messages", rows)
+                .put("count", 0)
+                .put("error", "permission_denied: SMS")
+        }
         val uri = Telephony.Sms.CONTENT_URI
         query(uri, arrayOf(
             Telephony.Sms._ID,
@@ -137,6 +143,12 @@ class ExportEngine(private val context: Context) {
 
     private fun collectCallLogs(): JSONObject {
         val rows = JSONArray()
+        if (!PermissionHelper.hasPermission(context, android.Manifest.permission.READ_CALL_LOG)) {
+            return JSONObject()
+                .put("calls", rows)
+                .put("count", 0)
+                .put("error", "permission_denied: Call logs")
+        }
         query(CallLog.Calls.CONTENT_URI, arrayOf(
             CallLog.Calls._ID,
             CallLog.Calls.NUMBER,
@@ -178,6 +190,16 @@ class ExportEngine(private val context: Context) {
     }
 
     private fun collectMediaStore(includeDeleted: Boolean): JSONObject {
+        val needsMediaPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        if (needsMediaPermission && !PermissionHelper.hasAllRequired(context)) {
+            return JSONObject()
+                .put("images", JSONArray())
+                .put("videos", JSONArray())
+                .put("audio", JSONArray())
+                .put("include_deleted", includeDeleted)
+                .put("count", 0)
+                .put("error", "permission_denied: Media")
+        }
         val images = collectMediaBucket(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, includeDeleted)
         val videos = collectMediaBucket(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, includeDeleted)
         val audio = collectMediaBucket(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, includeDeleted)

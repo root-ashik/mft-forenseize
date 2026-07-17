@@ -14,4 +14,7 @@
     <string name="permissions_all_granted">All required permissions granted.</string>
     <string name="permissions_missing">Missing: %1$s\n\nTap Grant Permissions and allow each prompt on your phone.</string>
     <string name="permissions_requesting">Requesting %1$d permission(s)…</string>
+    <string name="permissions_requesting_toast">Allow: %1$s</string>
+    <string name="permissions_still_missing">Still missing: %1$s. Tap Grant Permissions again or open App Settings.</string>
+    <string name="permissions_open_settings_hint">Some permissions were denied. Use Open App Settings to grant them manually.</string>
 </resources>

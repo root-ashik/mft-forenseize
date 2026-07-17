@@ -222,6 +222,138 @@ class BrowserSearchRepository:
         )
     """
 
+    _CACHE_SELECT = """
+        SELECT
+            c.cache_id AS artifact_id,
+            'cache' AS artifact_type,
+            c.case_number,
+            c.device_uid,
+            c.app_key,
+            c.profile_id,
+            c.url AS primary_text,
+            c.cache_key AS secondary_text,
+            c.last_updated AS event_time,
+            c.evidence_id,
+            ba.display_name AS app_display_name,
+            bp.profile_name,
+            NULL AS timeline_id,
+            NULL AS timeline_dedup_key,
+            NULL AS timeline_event_type
+        FROM browser_cache_index c
+        LEFT JOIN browser_apps ba ON ba.app_key = c.app_key
+        LEFT JOIN browser_profiles bp ON bp.profile_id = c.profile_id
+    """
+
+    _AUTOFILL_SELECT = """
+        SELECT
+            a.autofill_id AS artifact_id,
+            'autofill' AS artifact_type,
+            a.case_number,
+            a.device_uid,
+            a.app_key,
+            a.profile_id,
+            a.field_name AS primary_text,
+            CAST(a.use_count AS TEXT) AS secondary_text,
+            COALESCE(a.last_used_time, a.created_time) AS event_time,
+            a.evidence_id,
+            ba.display_name AS app_display_name,
+            bp.profile_name,
+            NULL AS timeline_id,
+            NULL AS timeline_dedup_key,
+            NULL AS timeline_event_type
+        FROM browser_autofill a
+        LEFT JOIN browser_apps ba ON ba.app_key = a.app_key
+        LEFT JOIN browser_profiles bp ON bp.profile_id = a.profile_id
+    """
+
+    _SESSION_SELECT = """
+        SELECT
+            s.session_id AS artifact_id,
+            'session' AS artifact_type,
+            s.case_number,
+            s.device_uid,
+            s.app_key,
+            s.profile_id,
+            s.session_type AS primary_text,
+            CAST(s.tab_count AS TEXT) AS secondary_text,
+            s.started_time AS event_time,
+            s.evidence_id,
+            ba.display_name AS app_display_name,
+            bp.profile_name,
+            NULL AS timeline_id,
+            NULL AS timeline_dedup_key,
+            NULL AS timeline_event_type
+        FROM browser_sessions s
+        LEFT JOIN browser_apps ba ON ba.app_key = s.app_key
+        LEFT JOIN browser_profiles bp ON bp.profile_id = s.profile_id
+    """
+
+    _TAB_SELECT = """
+        SELECT
+            t.tab_id AS artifact_id,
+            'tab' AS artifact_type,
+            t.case_number,
+            t.device_uid,
+            t.app_key,
+            t.profile_id,
+            t.url AS primary_text,
+            t.title AS secondary_text,
+            t.last_accessed AS event_time,
+            t.evidence_id,
+            ba.display_name AS app_display_name,
+            bp.profile_name,
+            NULL AS timeline_id,
+            NULL AS timeline_dedup_key,
+            NULL AS timeline_event_type
+        FROM browser_tabs t
+        LEFT JOIN browser_apps ba ON ba.app_key = t.app_key
+        LEFT JOIN browser_profiles bp ON bp.profile_id = t.profile_id
+    """
+
+    _PERMISSION_SELECT = """
+        SELECT
+            p.permission_id AS artifact_id,
+            'permission' AS artifact_type,
+            p.case_number,
+            p.device_uid,
+            p.app_key,
+            p.profile_id,
+            p.origin AS primary_text,
+            p.permission_type AS secondary_text,
+            p.last_updated AS event_time,
+            p.evidence_id,
+            ba.display_name AS app_display_name,
+            bp.profile_name,
+            NULL AS timeline_id,
+            NULL AS timeline_dedup_key,
+            NULL AS timeline_event_type
+        FROM browser_permissions p
+        LEFT JOIN browser_apps ba ON ba.app_key = p.app_key
+        LEFT JOIN browser_profiles bp ON bp.profile_id = p.profile_id
+    """
+
+    _STORAGE_SELECT = """
+        SELECT
+            s.storage_id AS artifact_id,
+            'storage' AS artifact_type,
+            s.case_number,
+            s.device_uid,
+            s.app_key,
+            s.profile_id,
+            s.origin AS primary_text,
+            s.storage_type AS secondary_text,
+            s.last_updated AS event_time,
+            s.evidence_id,
+            ba.display_name AS app_display_name,
+            bp.profile_name,
+            NULL AS timeline_id,
+            NULL AS timeline_dedup_key,
+            NULL AS timeline_event_type
+        FROM browser_storage_metadata s
+        LEFT JOIN browser_apps ba ON ba.app_key = s.app_key
+        LEFT JOIN browser_profiles bp ON bp.profile_id = s.profile_id
+    """
+
     def __init__(self, db_path: Optional[str] = None) -> None:
         self.db = MFTDatabase(db_path) if db_path else get_db()
 
@@ -308,6 +440,18 @@ class BrowserSearchRepository:
             selects.append(self._DOMAIN_SELECT)
         if not artifact_type or artifact_type == "navigation":
             selects.append(self._NAVIGATION_SELECT)
+        if not artifact_type or artifact_type == "cache":
+            selects.append(self._CACHE_SELECT)
+        if not artifact_type or artifact_type == "autofill":
+            selects.append(self._AUTOFILL_SELECT)
+        if not artifact_type or artifact_type == "session":
+            selects.append(self._SESSION_SELECT)
+        if not artifact_type or artifact_type == "tab":
+            selects.append(self._TAB_SELECT)
+        if not artifact_type or artifact_type == "permission":
+            selects.append(self._PERMISSION_SELECT)
+        if not artifact_type or artifact_type == "storage":
+            selects.append(self._STORAGE_SELECT)
         if not selects:
             return []
 
@@ -346,6 +490,12 @@ class BrowserSearchRepository:
             self._EXTENSION_SELECT,
             self._DOMAIN_SELECT,
             self._NAVIGATION_SELECT,
+            self._CACHE_SELECT,
+            self._AUTOFILL_SELECT,
+            self._SESSION_SELECT,
+            self._TAB_SELECT,
+            self._PERMISSION_SELECT,
+            self._STORAGE_SELECT,
         ]
         union_sql = " UNION ALL ".join(selects)
         clauses, params = self._build_where(filters)

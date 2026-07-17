@@ -34,6 +34,9 @@ object PermissionHelper {
 
     fun hasAllRequired(context: Context): Boolean = missingRuntimePermissions(context).isEmpty()
 
+    fun hasPermission(context: Context, permission: String): Boolean =
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
     fun permissionLabel(permission: String): String = when (permission) {
         Manifest.permission.READ_CONTACTS -> "Contacts"
         Manifest.permission.READ_SMS -> "SMS"
