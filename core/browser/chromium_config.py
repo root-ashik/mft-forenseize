@@ -48,6 +48,11 @@ def chromium_artifact_targets(storage_root: str, package: BrowserPackageConfig) 
         f"/data/data/{pkg}/app_defaultprofile/Default",
         f"/data/data/{pkg}/app_chrome",
     )
+    if package.app_key == "samsung_internet":
+        profile_roots = profile_roots + (
+            f"/data/data/{pkg}/app_sbrowser/Default",
+            f"/data/data/{pkg}/app_sbrowser",
+        )
     db_paths = tuple(f"{base}/{name}" for base in profile_roots for name in CHROMIUM_DATABASE_FILENAMES)
     pref_paths = tuple(f"{base}/{name}" for base in profile_roots for name in CHROMIUM_PREFERENCE_FILES)
     cache_paths = (

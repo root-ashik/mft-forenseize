@@ -89,10 +89,17 @@ class ContactsCollector(BaseCollector):
                     errors.append(f"call_logs {uri}: {exc}")
 
             call_logs_json = call_logs_dir / "call_logs.json"
-            call_logs_json.write_text(
-                json.dumps({"calls": all_call_rows, "count": len(all_call_rows)}, indent=2),
-                encoding="utf-8",
-            )
+            call_payload: Dict[str, Any] = {
+                "calls": all_call_rows,
+                "count": len(all_call_rows),
+                "source": "adb_content_query",
+            }
+            if not all_call_rows:
+                call_payload["warning"] = (
+                    "No call log rows from ADB. Grant Call logs permission in the MFT-Pro Connector app "
+                    "on the phone — direct ADB queries are blocked on Android 10+ without root."
+                )
+            call_logs_json.write_text(json.dumps(call_payload, indent=2), encoding="utf-8")
             self._append_evidence_index_entry(
                 call_logs_json, "Call Logs", "call_logs", "call_logs.json", source_path="content://call_log/calls"
             )

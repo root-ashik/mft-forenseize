@@ -131,9 +131,10 @@ class BrowserViewer(QWidget):
         empty_title.setObjectName("section-title")
         empty_body = QLabel(
             "This case has no parsed browser data yet.\n\n"
-            "• Re-run acquisition with the Browser Artifacts stage enabled\n"
-            "• Chrome, Firefox, Edge, Brave, and Samsung Internet are supported\n"
-            "• Parsing runs automatically when you open a browser source"
+            "• Re-run Full Device acquisition with Browser Artifacts enabled\n"
+            "• The connector app also attempts to export Chrome/Edge/Samsung History when accessible\n"
+            "• On non-root phones, browser databases may require root or a debuggable browser build\n"
+            "• Parsing runs automatically when you open a browser source here"
         )
         empty_body.setObjectName("muted")
         empty_body.setWordWrap(True)

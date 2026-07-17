@@ -186,8 +186,9 @@ class CallsViewer(QWidget):
         if self.app_key == "phone":
             return (
                 "This case has no native phone call history yet.\n\n"
-                "• Re-run acquisition with the Contacts stage enabled (includes call log export)\n"
-                "• Or use the MFT-Pro Connector app export on the device"
+                "• Open the MFT-Pro Connector app on the phone → Grant Permissions → allow Call logs\n"
+                "• Re-run Full Device acquisition (connector export runs after permissions)\n"
+                "• Direct ADB call log queries are blocked on Android 10+ without the connector"
             )
         if self.app_key in {"whatsapp", "telegram", "signal", "messenger", "instagram"}:
             title = _APP_TITLES.get(self.app_key, self.app_key.title())

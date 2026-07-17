@@ -105,7 +105,9 @@ class BrowserCollector(BaseCollector):
             adb_path = adb_manager.adb_path
             if not adb_path:
                 return False
-            safe_name = relative_path.replace("/", "_")
+            safe_name = Path(relative_path).name
+            if not safe_name:
+                return False
             destination = local_staging / safe_name
             self.ctx.diagnostic("INFO", f"{self.label}: run-as fallback -> {relative_path}")
             if not pull_sandbox_file(

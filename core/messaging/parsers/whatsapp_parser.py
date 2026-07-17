@@ -49,6 +49,15 @@ from core.messaging.whatsapp_backup_decrypt import (
 from core.messaging.whatsapp_key_resolver import resolve_backup_key
 
 
+def _safe_call_duration(value: object) -> Optional[int]:
+    if value in (None, "", "NULL", "null"):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 class WhatsAppParser(MessagingParser):
     """Parse lawfully acquired WhatsApp ``msgstore.db`` artifacts."""
 
@@ -182,6 +191,7 @@ class WhatsAppParser(MessagingParser):
                 chats = reader._chats_from_messages()
 
             total_chats = len(chats)
+            conversation_by_jid: Dict[str, ParsedConversation] = {}
             for chat_index, chat in enumerate(chats):
                 if progress is not None and (
                     chat_index == 0 or chat_index == total_chats - 1 or chat_index % 10 == 0
@@ -203,6 +213,7 @@ class WhatsAppParser(MessagingParser):
                         media_resolver=media_resolver,
                     )
                     parsed.conversations.append(parsed_conversation)
+                    conversation_by_jid[chat.jid] = parsed_conversation
                     parsed.timeline_events.extend(chat_timeline)
                     for message in parsed_conversation.messages:
                         if message.external_message_id and message.external_message_id.startswith("wa-msg-"):
@@ -215,7 +226,31 @@ class WhatsAppParser(MessagingParser):
 
             for call in reader.iter_call_log():
                 try:
-                    parsed.timeline_events.append(self._timeline_for_call(call))
+                    if call.jid not in conversation_by_jid:
+                        synthetic = WhatsAppChatRow(
+                            chat_id=int(call.call_id),
+                            jid=call.jid,
+                            subject=None,
+                            created_timestamp=None,
+                            is_group=False,
+                        )
+                        parsed_conversation, chat_timeline = self._parse_chat(
+                            context,
+                            source,
+                            reader,
+                            synthetic,
+                            evidence_root,
+                            parsed.warnings,
+                            media_resolver=media_resolver,
+                        )
+                        parsed.conversations.append(parsed_conversation)
+                        conversation_by_jid[call.jid] = parsed_conversation
+                        parsed.timeline_events.extend(chat_timeline)
+
+                    call_message, call_timeline = self._map_call_log_to_message(call)
+                    if call_message is not None:
+                        conversation_by_jid[call.jid].messages.append(call_message)
+                    parsed.timeline_events.extend(call_timeline)
                 except Exception as exc:
                     parsed.warnings.append(f"Failed to parse call log entry {call.call_id}: {exc}")
 
@@ -766,6 +801,43 @@ class WhatsAppParser(MessagingParser):
                 },
             )
         ]
+
+    def _map_call_log_to_message(self, call) -> tuple[Optional[Message], List[ParsedTimelineEvent]]:
+        timeline_events = [self._timeline_for_call(call)]
+        call_kind = "video" if call.video_call else "voice"
+        direction = "outgoing" if call.from_me else "incoming"
+        if call.is_missed:
+            body = f"Missed {call_kind} call"
+        elif call.duration_seconds and call.duration_seconds > 0:
+            body = f"{direction.capitalize()} {call_kind} call ({call.duration_seconds}s)"
+        else:
+            body = f"{direction.capitalize()} {call_kind} call"
+
+        peer = jid_to_profile_id(call.jid) or call.jid
+        call_record = MessageCall(
+            call_type=call_kind,
+            call_direction=direction,
+            duration_seconds=_safe_call_duration(call.duration_seconds),
+            started_time=normalize_timestamp(call.timestamp_raw),
+            participant_external_id=peer,
+            metadata={
+                "call_id": call.call_id,
+                "jid": call.jid,
+                "missed": call.is_missed,
+                "answered": call.is_answered,
+            },
+        )
+        message = Message(
+            external_message_id=f"wa-call-{call.call_id}",
+            timestamp_utc=normalize_timestamp(call.timestamp_raw),
+            message_type=MESSAGE_TYPE_CALL,
+            sender_external_id="self" if call.from_me else peer,
+            receiver_external_id=peer if call.from_me else "self",
+            body=body,
+            call=call_record,
+            metadata={"call_id": call.call_id, "video_call": call.video_call},
+        )
+        return message, timeline_events
 
     @staticmethod
     def _timeline_for_call(call) -> ParsedTimelineEvent:

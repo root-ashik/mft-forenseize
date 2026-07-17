@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Set
+from typing import List, Optional, Set
 
 from core.browser.chromium_config import CHROMIUM_DATABASE_FILENAMES, BrowserPackageConfig
 from core.browser.errors import ParserValidationResult
@@ -42,6 +42,19 @@ from core.browser.parsers.chromium_schema import DOWNLOAD_STATE_COMPLETED, DOWNL
 from core.browser.url_utils import extract_domain
 
 
+def _match_chromium_db_name(name: str, stem: str, known_names: Set[str]) -> Optional[str]:
+    if name in known_names or stem in known_names:
+        return name if name in known_names else stem
+    for known in known_names:
+        if name == known or stem == known:
+            return known
+        if name.endswith(f"_{known}") or stem.endswith(f"_{known}"):
+            return known
+        if known in name and known not in ("Web Data",):
+            return known
+    return None
+
+
 class ChromiumBrowserParser(BrowserParser):
     """Shared parser for Chromium-family browsers."""
 
@@ -66,7 +79,8 @@ class ChromiumBrowserParser(BrowserParser):
                 for candidate in root.rglob(pattern):
                     if not candidate.is_file() or candidate.name.endswith(("-wal", "-shm")):
                         continue
-                    if candidate.name not in known_names and candidate.stem not in known_names:
+                    matched_name = _match_chromium_db_name(candidate.name, candidate.stem, known_names)
+                    if matched_name is None:
                         continue
                     resolved = str(candidate.resolve())
                     if resolved in seen:
@@ -75,27 +89,27 @@ class ChromiumBrowserParser(BrowserParser):
                         ParserSource(
                             path=resolved,
                             description=f"{self.display_name} database ({candidate.name})",
-                            metadata={"package": self.package_config.package_name, "filename": candidate.name},
+                            metadata={"package": self.package_config.package_name, "filename": matched_name},
                         )
                     )
                     seen.add(resolved)
-            for filename in known_names:
-                if "." in filename:
+            for candidate in root.rglob("*"):
+                if not candidate.is_file() or candidate.name.endswith(("-wal", "-shm")):
                     continue
-                for candidate in root.rglob(filename):
-                    if not candidate.is_file():
-                        continue
-                    resolved = str(candidate.resolve())
-                    if resolved in seen:
-                        continue
-                    sources.append(
-                        ParserSource(
-                            path=resolved,
-                            description=f"{self.display_name} database ({candidate.name})",
-                            metadata={"package": self.package_config.package_name, "filename": candidate.name},
-                        )
+                matched_name = _match_chromium_db_name(candidate.name, candidate.stem, known_names)
+                if matched_name is None:
+                    continue
+                resolved = str(candidate.resolve())
+                if resolved in seen:
+                    continue
+                sources.append(
+                    ParserSource(
+                        path=resolved,
+                        description=f"{self.display_name} database ({candidate.name})",
+                        metadata={"package": self.package_config.package_name, "filename": matched_name},
                     )
-                    seen.add(resolved)
+                )
+                seen.add(resolved)
         return sources
 
     def validate(self, context: ParserContext, source: ParserSource) -> bool:

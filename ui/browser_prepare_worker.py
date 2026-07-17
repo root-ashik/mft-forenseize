@@ -90,6 +90,7 @@ class BrowserPrepareThread(QThread):
             parser_keys = [self.app_key] if self.app_key else [parser.app_key for parser in engine.list_registered_parsers()]
             processed = 0
             new_artifacts = 0
+            last_error = ""
             for index, key in enumerate(parser_keys):
                 _progress(
                     10 + int(80 * index / max(1, len(parser_keys))),
@@ -100,7 +101,8 @@ class BrowserPrepareThread(QThread):
                     result = engine.execute_parser(key, context, publish_timeline=False)
                     processed += int(result.get("sources_processed") or 0)
                     new_artifacts += int(result.get("new_artifacts") or 0)
-                except Exception:
+                except Exception as exc:
+                    last_error = str(exc)
                     continue
 
             if processed == 0 and not _browser_data_loaded(
@@ -109,10 +111,11 @@ class BrowserPrepareThread(QThread):
                 app_key=self.app_key,
                 db_path=self.db_path,
             ):
-                self.completed.emit(
-                    False,
-                    "No browser databases were found. Re-run acquisition with the Browser Artifacts stage enabled.",
+                detail = last_error or (
+                    "No browser databases were found. Install the connector app, grant permissions, "
+                    "and re-run acquisition with the Browser Artifacts stage enabled."
                 )
+                self.completed.emit(False, detail)
                 return
             self.completed.emit(True, "")
         except Exception as exc:

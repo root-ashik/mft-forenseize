@@ -49,6 +49,7 @@ class ExportEngine(private val context: Context) {
         writeArtifact("deleted_media_metadata.json", collectMediaStore(includeDeleted = true))
         writeArtifact("notification_history.json", collectNotificationHistory())
         writeArtifact("usage_statistics.json", collectUsageStats())
+        writeArtifact("browser_artifacts.json", BrowserExporter.collect(exportDir))
 
         val complete = JSONObject()
             .put("status", "success")

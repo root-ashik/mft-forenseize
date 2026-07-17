@@ -57,11 +57,25 @@ def _format_timestamp(value: object) -> str:
     return format_epoch_timestamp(value, utc=True)
 
 
+def _safe_int(value: object) -> Optional[int]:
+    if value in (None, "", "NULL", "null"):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _direction_label(value: object) -> str:
     if isinstance(value, int):
         return _CALL_TYPE_LABELS.get(value, "unknown")
-    text = str(value or "").strip().lower()
-    return text or "unknown"
+    text = str(value or "").strip()
+    if text.isdigit():
+        return _CALL_TYPE_LABELS.get(int(text), "unknown")
+    lowered = text.lower()
+    if lowered in set(_CALL_TYPE_LABELS.values()):
+        return lowered
+    return lowered or "unknown"
 
 
 def duration_label(seconds: Optional[int]) -> str:
@@ -87,7 +101,7 @@ def _from_connector_calls(path: Path) -> List[DeviceCall]:
                 direction=_direction_label(row.get("type")),
                 call_type="phone",
                 timestamp=_format_timestamp(row.get("date")),
-                duration_seconds=int(row["duration"]) if row.get("duration") not in (None, "") else None,
+                duration_seconds=_safe_int(row.get("duration")),
                 source="device",
             )
         )
@@ -101,7 +115,9 @@ def _from_content_rows(rows: List[Dict[str, str]]) -> List[DeviceCall]:
         if not number:
             continue
         duration_raw = row.get("duration")
-        duration = int(duration_raw) if duration_raw and str(duration_raw).isdigit() else None
+        duration = _safe_int(duration_raw) if duration_raw is not None else None
+        if duration is None and duration_raw and str(duration_raw).isdigit():
+            duration = int(duration_raw)
         calls.append(
             DeviceCall(
                 number=number,

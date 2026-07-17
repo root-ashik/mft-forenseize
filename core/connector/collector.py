@@ -118,6 +118,7 @@ class ConnectorCollector:
                         artifact_type = self._infer_artifact_type(relative)
                         if artifact_type:
                             artifacts_collected.append(artifact_type)
+                        self._stage_pulled_connector_file(local_file, relative)
         else:
             self.log("INFO", "Connector export empty — attempting ADB fallback collection")
             fallback = _adb_fallback_collect(self.run_adb, self.discovery_timeout)
@@ -128,19 +129,25 @@ class ConnectorCollector:
             }
             for artifact_type, info in fallback.items():
                 rows = info.get("rows") or []
-                if info.get("status") not in {"partial", "empty"} or not rows:
-                    continue
                 filename, key = payload_map.get(artifact_type, (f"{artifact_type}.json", artifact_type))
                 local_file = self.staging_root / session.session_id / filename
                 local_file.parent.mkdir(parents=True, exist_ok=True)
-                local_file.write_text(
-                    json.dumps({key: rows, "count": len(rows), "source": "adb_fallback"}, indent=2),
-                    encoding="utf-8",
-                )
+                payload: Dict[str, Any] = {
+                    key: rows,
+                    "count": len(rows),
+                    "source": "adb_fallback",
+                }
+                if info.get("status") == "error":
+                    payload["error"] = info.get("error")
+                elif not rows:
+                    payload["error"] = "empty_or_permission_denied"
+                local_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
                 entry = self._register_local_file(local_file, f"connector://{artifact_type}")
                 if entry:
                     pulled_files.append(entry)
-                    artifacts_collected.append(artifact_type)
+                    if rows:
+                        artifacts_collected.append(artifact_type)
+                    self._mirror_connector_artifact(local_file, artifact_type)
 
         manifest_path = self.staging_root / session.session_id / "connector_manifest.json"
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -167,6 +174,45 @@ class ConnectorCollector:
             "pulled_files": pulled_files,
             "manifest_path": str(manifest_path),
         }
+
+    def _mirror_connector_artifact(self, local_file: Path, artifact_type: str) -> None:
+        """Copy connector JSON artifacts into standard evidence folders for loaders."""
+        if artifact_type == "call_logs":
+            target_dir = self.evidence_root / "call_logs"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target = target_dir / "call_logs.json"
+            try:
+                target.write_text(local_file.read_text(encoding="utf-8"), encoding="utf-8")
+                self._register_local_file(target, "connector://call_logs/mirror")
+            except Exception:
+                pass
+
+    def _stage_pulled_connector_file(self, local_file: Path, remote_name: str) -> None:
+        """Stage browser History databases from connector export into parser search paths."""
+        lower = remote_name.lower().replace("\\", "/")
+        if local_file.name == "History" or lower.endswith("/history"):
+            parts = lower.split("/")
+            app_key = "chrome"
+            if "browser" in parts:
+                idx = parts.index("browser")
+                if idx + 1 < len(parts):
+                    app_key = parts[idx + 1]
+            elif "samsung" in lower:
+                app_key = "samsung_internet"
+            elif "edge" in lower or "emmx" in lower:
+                app_key = "edge"
+            elif "brave" in lower:
+                app_key = "brave"
+            target_dir = self.evidence_root / f"{app_key}_databases" / "connector_export"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target = target_dir / "History"
+            try:
+                target.write_bytes(local_file.read_bytes())
+                self._register_local_file(target, f"connector://browser/{app_key}/History")
+            except Exception:
+                pass
+        elif local_file.name == "call_logs.json":
+            self._mirror_connector_artifact(local_file, "call_logs")
 
     def _infer_artifact_type(self, filename: str) -> Optional[str]:
         lower = filename.lower()
