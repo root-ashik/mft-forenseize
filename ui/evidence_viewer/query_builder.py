@@ -271,6 +271,8 @@ def build_evidence_query_kwargs(
             kwargs["category_prefix"] = scope["category_prefix"]
         elif scope.get("category_in"):
             kwargs["category_in"] = scope["category_in"]
+        if scope.get("artifact_category"):
+            kwargs = apply_artifact_scope_to_query_kwargs(scope, kwargs)
     elif scope.get("scope") == "bookmarked":
         kwargs["bookmark_flag"] = True
     elif scope.get("scope") == "artifact_category":

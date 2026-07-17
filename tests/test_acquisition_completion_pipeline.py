@@ -316,27 +316,82 @@ class AcquisitionCompletionPipelineTests(unittest.TestCase):
         dashboard._handle_completion_action.assert_called_once_with(CompletionAction.START_NEW_ACQUISITION)
         mock_quit.assert_not_called()
 
-    @patch("ui.acquisition_wizard.show_acquisition_success")
+    @patch("ui.acquisition_wizard.build_acquisition_success_message", return_value=("Acquisition Complete", "Files acquired: 3"))
     @patch("ui.acquisition_wizard.AcquisitionWizard.accept")
-    def test_wizard_does_not_auto_accept_on_completion_emit(self, mock_accept, mock_success) -> None:
+    def test_wizard_does_not_auto_accept_on_completion_emit(self, mock_accept, mock_success_msg) -> None:
         from ui.acquisition_wizard import AcquisitionWizard
 
         wizard = AcquisitionWizard.__new__(AcquisitionWizard)
+        wizard._acquisition_completed = False
+        wizard._pending_result = None
+        wizard._completion_ui_timer = MagicMock()
+        wizard._stop_telemetry_controller = MagicMock()
+        wizard._stop_completion_watch = MagicMock()
         wizard.manager = MagicMock()
         wizard.manager.should_prompt_connector_uninstall.return_value = False
         wizard.acquire_progress = MagicMock()
         wizard.acquire_status = MagicMock()
+        wizard.acquire_success_title = MagicMock()
+        wizard.acquire_success_body = MagicMock()
+        wizard.acquire_success_panel = MagicMock()
+        wizard.connector_post_panel = MagicMock()
+        wizard.acquire_detail = MagicMock()
+        wizard.acquire_detail.document.return_value.blockCount.return_value = 1
+        wizard.back_btn = MagicMock()
+        wizard.next_btn = MagicMock()
+        wizard.cancel_btn = MagicMock()
+        wizard.finish_btn = MagicMock()
         wizard.acquisition_finished = MagicMock()
         wizard.acquisition_finished.emit = MagicMock()
+        wizard._trim_acquire_detail = MagicMock()
+        wizard.setWindowTitle = MagicMock()
 
         result = {"status": "success", "summary": {"files_acquired": 3}}
         wizard._complete_acquisition_on_main_thread(result)
 
-        mock_success.assert_called_once_with(wizard, result)
+        mock_success_msg.assert_called_once_with(result)
         wizard.acquire_progress.setValue.assert_called_once_with(100)
-        wizard.acquire_status.setText.assert_called_once_with("Acquisition complete")
-        wizard.acquisition_finished.emit.assert_called_once()
+        wizard.acquire_success_panel.show.assert_called_once()
+        wizard.finish_btn.show.assert_called_once()
+        wizard.acquisition_finished.emit.assert_not_called()
         mock_accept.assert_not_called()
+
+    @patch("ui.acquisition_wizard.build_acquisition_success_message", return_value=("Acquisition Complete", "Files acquired: 1"))
+    def test_wizard_shows_inline_connector_uninstall_after_success(self, mock_success_msg) -> None:
+        from ui.acquisition_wizard import AcquisitionWizard
+
+        wizard = AcquisitionWizard.__new__(AcquisitionWizard)
+        wizard._acquisition_completed = False
+        wizard._pending_result = None
+        wizard._completion_ui_timer = MagicMock()
+        wizard._stop_telemetry_controller = MagicMock()
+        wizard._stop_completion_watch = MagicMock()
+        wizard.manager = MagicMock()
+        wizard.manager.should_prompt_connector_uninstall.return_value = True
+        wizard.acquire_progress = MagicMock()
+        wizard.acquire_status = MagicMock()
+        wizard.acquire_success_title = MagicMock()
+        wizard.acquire_success_body = MagicMock()
+        wizard.acquire_success_panel = MagicMock()
+        wizard.connector_post_panel = MagicMock()
+        wizard.connector_post_status = MagicMock()
+        wizard.acquire_detail = MagicMock()
+        wizard.acquire_detail.document.return_value.blockCount.return_value = 1
+        wizard.back_btn = MagicMock()
+        wizard.next_btn = MagicMock()
+        wizard.cancel_btn = MagicMock()
+        wizard.finish_btn = MagicMock()
+        wizard.acquisition_finished = MagicMock()
+        wizard.acquisition_finished.emit = MagicMock()
+        wizard._trim_acquire_detail = MagicMock()
+        wizard.setWindowTitle = MagicMock()
+
+        result = {"status": "success", "summary": {"files_acquired": 1}}
+        wizard._complete_acquisition_on_main_thread(result)
+
+        mock_success_msg.assert_called_once_with(result)
+        wizard.connector_post_panel.show.assert_called_once()
+        wizard.acquisition_finished.emit.assert_not_called()
 
     def test_build_acquisition_success_message_includes_summary(self) -> None:
         result = {
@@ -368,30 +423,22 @@ class AcquisitionCompletionPipelineTests(unittest.TestCase):
         self.assertEqual(title, "Acquisition Complete (with warnings)")
         self.assertIn("instagram: App not installed", text)
 
-    @patch("ui.acquisition_wizard.prompt_connector_uninstall", return_value="keep")
-    @patch("ui.acquisition_wizard.show_acquisition_success")
-    def test_wizard_prompts_connector_uninstall_after_success(self, mock_success, mock_uninstall) -> None:
+    @patch("ui.acquisition_wizard.build_acquisition_success_message", return_value=("Acquisition Complete", "body"))
+    def test_wizard_finish_emits_acquisition_finished(self, _mock_msg) -> None:
         from ui.acquisition_wizard import AcquisitionWizard
 
         wizard = AcquisitionWizard.__new__(AcquisitionWizard)
-        wizard.manager = MagicMock()
-        wizard.manager.should_prompt_connector_uninstall.return_value = True
-        wizard.manager.safe_uninstall_connector.return_value = {"connector_removed": False}
-        wizard.acquire_progress = MagicMock()
-        wizard.acquire_status = MagicMock()
-        wizard.acquire_detail = MagicMock()
-        wizard.acquire_detail.document.return_value.blockCount.return_value = 1
+        wizard._acquisition_completed = True
+        wizard._pending_result = {"status": "success", "summary": {"files_acquired": 1}}
+        wizard.connector_post_panel = MagicMock()
+        wizard.connector_post_panel.isVisible.return_value = False
+        wizard.connector_uninstall_btn = MagicMock()
         wizard.acquisition_finished = MagicMock()
         wizard.acquisition_finished.emit = MagicMock()
-        wizard._trim_acquire_detail = MagicMock()
+        wizard.try_show_completion_from_disk = MagicMock(return_value=False)
 
-        result = {"status": "success", "summary": {"files_acquired": 1}}
-        wizard._complete_acquisition_on_main_thread(result)
-
-        mock_success.assert_called_once_with(wizard, result)
-        mock_uninstall.assert_called_once_with(wizard)
-        wizard.manager.safe_uninstall_connector.assert_called_once_with("keep")
-        wizard.acquisition_finished.emit.assert_called_once_with(result)
+        wizard._on_finish_clicked()
+        wizard.acquisition_finished.emit.assert_called_once_with(wizard._pending_result)
 
     def test_completion_dialog_reports_generated_path_is_available(self) -> None:
         data = CompletionDialogData(

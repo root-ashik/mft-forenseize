@@ -365,6 +365,8 @@ def sources_for_category(
             elif key in {"camera", "screenshots"} and category_key == "images":
                 count = generic if key == "camera" else 0
             elif key == "downloads":
+                if category_key in {"images", "videos", "audio"}:
+                    continue
                 count = category_counts.get("Downloads", 0)
             else:
                 prefix = label if label not in {"Deleted", "Recovered"} else ""
@@ -428,6 +430,28 @@ def sources_for_category(
     return sources
 
 
+_MEDIA_CATEGORY_FILTERS: Dict[str, Tuple[Tuple[str, ...], List[str]]] = {
+    "images": (_IMAGE_EXTENSIONS, ["Images", "WhatsApp Images", "Telegram Images"]),
+    "videos": (_VIDEO_EXTENSIONS, ["Videos", "WhatsApp Videos", "Telegram Videos"]),
+    "audio": (_AUDIO_EXTENSIONS, ["Audio", "WhatsApp Audio", "Telegram Audio"]),
+    "documents": (_DOCUMENT_EXTENSIONS, ["Documents", "Downloads", "WhatsApp Documents", "Telegram Documents"]),
+}
+
+
+def _apply_media_type_filters(
+    result: Dict[str, Any],
+    artifact_category: Optional[str],
+    scope: Dict[str, Any],
+) -> None:
+    media = _MEDIA_CATEGORY_FILTERS.get(artifact_category or "")
+    if media is None:
+        return
+    extensions, prefixes = media
+    result["extension_in"] = list(extensions)
+    if not scope.get("category") and not scope.get("category_prefix") and not scope.get("category_in"):
+        result["category_prefix_in"] = prefixes
+
+
 def apply_artifact_scope_to_query_kwargs(
     scope: Dict[str, Any],
     kwargs: Dict[str, Any],
@@ -455,14 +479,13 @@ def apply_artifact_scope_to_query_kwargs(
 
     if scope.get("category"):
         result["category"] = scope["category"]
-        return result
-
     if scope.get("category_prefix"):
         result["category_prefix"] = scope["category_prefix"]
-        return result
-
     if scope.get("category_in"):
         result["category_in"] = scope["category_in"]
+
+    if artifact_category in _MEDIA_CATEGORY_FILTERS:
+        _apply_media_type_filters(result, artifact_category, scope)
         return result
 
     if artifact_category == "messages":
@@ -473,22 +496,6 @@ def apply_artifact_scope_to_query_kwargs(
         return result
     if artifact_category == "contacts":
         result["category_in"] = ["Contacts"]
-        return result
-    if artifact_category == "images":
-        result["extension_in"] = list(_IMAGE_EXTENSIONS)
-        result["category_prefix_in"] = ["Images", "WhatsApp Images", "Telegram Images"]
-        return result
-    if artifact_category == "videos":
-        result["extension_in"] = list(_VIDEO_EXTENSIONS)
-        result["category_prefix_in"] = ["Videos", "WhatsApp Videos", "Telegram Videos"]
-        return result
-    if artifact_category == "audio":
-        result["extension_in"] = list(_AUDIO_EXTENSIONS)
-        result["category_prefix_in"] = ["Audio", "WhatsApp Audio", "Telegram Audio"]
-        return result
-    if artifact_category == "documents":
-        result["extension_in"] = list(_DOCUMENT_EXTENSIONS)
-        result["category_prefix_in"] = ["Documents", "Downloads", "WhatsApp Documents", "Telegram Documents"]
         return result
     if artifact_category == "email":
         result["path_contains"] = "mail"

@@ -46,6 +46,24 @@ def _parse_contacts_file(path: Path) -> Dict[str, str]:
     return _parse_contacts_file_from_text(path.read_text(encoding="utf-8", errors="replace"))
 
 
+def _load_device_phone_names(evidence_root: Path) -> Dict[str, str]:
+    """Load phone->name map from all standard contact evidence files."""
+    from core.device.contacts_loader import load_device_contacts
+
+    mapping: Dict[str, str] = {}
+    for contact in load_device_contacts(evidence_root):
+        label = (contact.display_name or "").strip()
+        if not label or _is_numeric_label(label):
+            continue
+        digits = _digits_only(contact.phone_number)
+        if not digits:
+            continue
+        mapping[digits] = label
+        if len(digits) > 10:
+            mapping[digits[-10:]] = label
+    return mapping
+
+
 def _load_lid_display_names(evidence_root: Path) -> Dict[str, str]:
     """Load WhatsApp saved names from msgstore ``lid_display_name`` (+ phone via jid_map)."""
     names: Dict[str, str] = {}
@@ -181,9 +199,15 @@ def _parse_contacts_file_from_text(text: str) -> Dict[str, str]:
         display_match = re.search(r"display_name=([^,]+)", line)
         name_match = re.search(r"name=([^,]+)", line)
         number_match = re.search(r"number=([^,]+)", line)
+        data1_match = re.search(r"data1=([^,]+)", line)
+        data4_match = re.search(r"data4=([^,]+)", line)
         display = (display_match.group(1) if display_match else "").strip()
         name = (name_match.group(1) if name_match else "").strip()
         number = (number_match.group(1) if number_match else "").strip()
+        if not number:
+            number = (data1_match.group(1) if data1_match else "").strip()
+        if not number or number.upper() == "NULL":
+            number = (data4_match.group(1) if data4_match else "").strip()
         label = display or name
         if not label or label.upper() == "NULL":
             continue
@@ -303,8 +327,11 @@ class ContactResolver:
         if self._loaded:
             return
         if self.evidence_root and self.evidence_root.exists():
+            self._phone_names = _load_device_phone_names(self.evidence_root)
             contacts_path = self.evidence_root / "contacts" / "contacts.txt"
-            self._phone_names = _parse_contacts_file(contacts_path)
+            self._phone_names.update(_parse_contacts_file(contacts_path))
+            phones_path = self.evidence_root / "contacts" / "contacts_phones.txt"
+            self._phone_names.update(_parse_contacts_file_from_text(phones_path.read_text(encoding="utf-8", errors="replace")) if phones_path.is_file() else {})
             live_contacts_path = self.evidence_root / "contacts" / "live_contacts.txt"
             self._phone_names.update(_parse_contacts_file(live_contacts_path))
             self._phone_names.update(_load_live_device_contacts(self.evidence_root))

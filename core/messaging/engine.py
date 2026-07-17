@@ -22,16 +22,14 @@ from database.repositories.message_repository import MessageRepository
 from database.repositories.messaging_app_repository import MessagingAppRepository
 from database.repositories.participant_repository import ParticipantRepository
 from database.repositories.timeline_repository import TimelineRepository
+from database.mft_database import resolve_db_path
 
 
 class MessagingEngine:
     """Register parsers, execute them, persist results, and publish timeline events."""
 
-    def __init__(
-        self,
-        db_path: Optional[str] = None,
-        registry: Optional[MessagingAppRegistry] = None,
-    ) -> None:
+    def __init__(self, db_path: Optional[str] = None, registry: Optional[MessagingAppRegistry] = None) -> None:
+        db_path = resolve_db_path(db_path)
         self.db_path = db_path
         self.registry = registry or MessagingAppRegistry()
         self.messaging_app_repository = MessagingAppRepository(db_path)
@@ -118,12 +116,26 @@ class MessagingEngine:
             )
             parsed_data = parser.parse(context, candidate)
             all_warnings.extend(parsed_data.warnings)
+            total_messages = sum(len(item.messages) for item in parsed_data.conversations)
+
+            def _storage_progress(saved: int, total: int, detail: str) -> None:
+                fraction = min(1.0, saved / max(total, 1))
+                _emit(
+                    86 + int(7 * fraction),
+                    f"Saving {parser_label} chats",
+                    detail,
+                )
+
             _emit(
                 86,
                 f"Saving {parser_label} chats",
-                f"Storing conversations from {source_label}",
+                f"Storing {total_messages:,} messages from {source_label}",
             )
-            stored = self.store_parsed_data(parsed_data, lightweight=context.lightweight_storage)
+            stored = self.store_parsed_data(
+                parsed_data,
+                lightweight=context.lightweight_storage,
+                progress_callback=_storage_progress if total_messages else None,
+            )
             stored_results.append(stored)
             total_new_messages += stored.new_messages
             if publish_timeline:
@@ -146,9 +158,14 @@ class MessagingEngine:
         parsed_data: ParsedMessagingData,
         *,
         lightweight: bool = False,
+        progress_callback: Optional[Any] = None,
     ) -> StoredMessagingResult:
         """Persist parser output via :class:`~core.messaging.conversation_builder.ConversationBuilder`."""
-        return self.conversation_builder.store(parsed_data, lightweight=lightweight)
+        return self.conversation_builder.store(
+            parsed_data,
+            lightweight=lightweight,
+            progress_callback=progress_callback,
+        )
 
     # -- timeline integration ----------------------------------------------
 

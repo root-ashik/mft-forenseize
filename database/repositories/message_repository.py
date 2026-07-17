@@ -15,7 +15,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from database.mft_database import MFTDatabase, get_db
+from database.mft_database import MFTDatabase, get_db, resolve_db_path
 
 WRITABLE_MESSAGE_COLUMNS = (
     "case_number",
@@ -46,7 +46,8 @@ class MessageRepository:
     """CRUD, search, filter, sort, and pagination query methods for the ``messages`` table."""
 
     def __init__(self, db_path: Optional[str] = None) -> None:
-        self.db = MFTDatabase(db_path) if db_path else get_db()
+        normalized = resolve_db_path(db_path)
+        self.db = MFTDatabase(normalized) if normalized else get_db()
 
     def _connect(self):
         return self.db._connect()
@@ -152,41 +153,66 @@ class MessageRepository:
             conn.close()
 
     def insert_many(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Insert many messages in one transaction (much faster than repeated insert())."""
+        """Insert many messages in one transaction using batched executemany."""
         if not rows:
             return []
 
         created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        payloads: List[Dict[str, Any]] = []
+        for fields in rows:
+            required = ("case_number", "device_uid", "conversation_id", "app_key", "timestamp_utc")
+            if any(not fields.get(key) for key in required):
+                raise ValueError(f"insert_many() requires {required}")
+            payload = dict(fields)
+            for flag in ("forwarded_flag", "edited_flag", "deleted_flag", "recovered_flag"):
+                if flag in payload:
+                    payload[flag] = self._as_bool_int(payload[flag])
+            payload.setdefault("created_at", created_at)
+            payloads.append(payload)
+
+        columns = [column for column in WRITABLE_MESSAGE_COLUMNS if any(column in row for row in payloads)]
+        columns.append("created_at")
+        column_list = ", ".join(columns)
+        placeholders = ", ".join("?" for _ in columns)
+
         inserted: List[Dict[str, Any]] = []
         conn = self._connect()
         try:
-            for fields in rows:
-                required = ("case_number", "device_uid", "conversation_id", "app_key", "timestamp_utc")
-                if any(not fields.get(key) for key in required):
-                    raise ValueError(f"insert_many() requires {required}")
-                payload = dict(fields)
-                for flag in ("forwarded_flag", "edited_flag", "deleted_flag", "recovered_flag"):
-                    if flag in payload:
-                        payload[flag] = self._as_bool_int(payload[flag])
-                payload.setdefault("created_at", created_at)
-                columns = [column for column in WRITABLE_MESSAGE_COLUMNS if column in payload] + ["created_at"]
-                values = [payload[column] for column in columns]
-                placeholders = ", ".join("?" for _ in columns)
-                column_list = ", ".join(columns)
-                cursor = conn.execute(
-                    f"INSERT INTO messages ({column_list}) VALUES ({placeholders})",
-                    values,
-                )
-                inserted.append(
-                    {
-                        "message_id": int(cursor.lastrowid),
-                        "external_message_id": payload.get("external_message_id"),
-                    }
-                )
+            max_before = int(conn.execute("SELECT COALESCE(MAX(message_id), 0) FROM messages").fetchone()[0])
+            values_batch = [[row.get(column) for column in columns] for row in payloads]
+            conn.executemany(
+                f"INSERT INTO messages ({column_list}) VALUES ({placeholders})",
+                values_batch,
+            )
             conn.commit()
+            new_rows = conn.execute(
+                """
+                SELECT *
+                FROM messages
+                WHERE message_id > ?
+                ORDER BY message_id ASC
+                """,
+                (max_before,),
+            ).fetchall()
+            for row in new_rows:
+                inserted.append(dict(row))
         finally:
             conn.close()
         return inserted
+
+    def update_reply_to_ids(self, updates: List[Tuple[int, int]]) -> None:
+        """Batch-update reply_to_message_id for many messages."""
+        if not updates:
+            return
+        conn = self._connect()
+        try:
+            conn.executemany(
+                "UPDATE messages SET reply_to_message_id = ? WHERE message_id = ?",
+                updates,
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
     def list_by_conversation(
         self, conversation_id: int, limit: Optional[int] = None, offset: Optional[int] = None

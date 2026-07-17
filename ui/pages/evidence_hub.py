@@ -20,6 +20,7 @@ EVIDENCE_HUB_CARDS: Tuple[Tuple[str, str, str, str], ...] = (
     ("calls", "Calls", "📞", "Phone and app call logs"),
     ("contacts", "Contacts", "👥", "Device contacts with call history"),
     ("browser", "Browser", "🌐", "History, cookies, and downloads"),
+    ("mail", "Mail", "📧", "Imported email archives and MIME evidence"),
     ("locations", "Locations", "📍", "GPS and map artifacts"),
     ("applications", "Applications", "📱", "Installed apps and APKs"),
     ("deleted", "Deleted & Recovered", "🗑", "Deleted and carved files"),
@@ -180,5 +181,8 @@ class EvidenceHubPage(QWidget):
             return
         if category_key == "browser":
             self.category_selected.emit("browser_hub", None)
+            return
+        if category_key == "mail":
+            self.category_selected.emit("mail_hub", None)
             return
         self.category_selected.emit(category_key, None)

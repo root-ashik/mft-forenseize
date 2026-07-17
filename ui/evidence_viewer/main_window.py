@@ -34,6 +34,7 @@ from database.case_manager import get_device_record, load_case
 from database.repositories.acquisition_repository import AcquisitionRepository
 from database.repositories.bookmark_repository import BookmarkRepository
 from database.repositories.note_repository import NoteRepository
+from ui.branding import window_title
 from ui.evidence_viewer.artifact_sidebar import ArtifactSidebar
 from ui.evidence_viewer.source_browser import SourceBrowser
 from ui.evidence_viewer.stats_dashboard import StatsDashboard
@@ -146,7 +147,7 @@ class EvidenceViewer(QMainWindow):
         return Path(__file__).resolve().parents[2] / "cases" / ".thumbnails"
 
     def _build_ui(self) -> None:
-        self.setWindowTitle("MFT-Pro Evidence Explorer")
+        self.setWindowTitle(window_title("Evidence Explorer"))
         self.resize(1400, 820)
         self.setMinimumSize(1100, 680)
 

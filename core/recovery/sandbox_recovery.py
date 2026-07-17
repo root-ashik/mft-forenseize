@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
+from core.utils.binary_validation import is_valid_acquired_binary
+
 
 @dataclass(frozen=True)
 class SandboxTarget:
@@ -80,7 +82,12 @@ def pull_sandbox_file(
         if result.returncode != 0 or not result.stdout or len(result.stdout) < 32:
             return False
         destination.write_bytes(result.stdout)
-        return destination.exists() and destination.stat().st_size > 0
+        if not destination.exists() or destination.stat().st_size == 0:
+            return False
+        if not is_valid_acquired_binary(destination):
+            destination.unlink(missing_ok=True)
+            return False
+        return True
     except Exception:
         return False
 

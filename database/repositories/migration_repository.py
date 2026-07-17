@@ -11,6 +11,7 @@ any filesystem access for metadata -- never runs again for that pair.
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime
 from typing import Any, Dict, Optional
 
@@ -77,6 +78,17 @@ class EvidenceMigrationRepository:
                 (case_number, device_uid, migrated_at, source_path, records_imported),
             )
             conn.commit()
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower():
+                raise
+            conn.rollback()
+            return self.get_status(case_number, device_uid) or {
+                "case_number": case_number,
+                "device_uid": device_uid,
+                "migrated_at": migrated_at,
+                "source_path": source_path,
+                "records_imported": records_imported,
+            }
         finally:
             conn.close()
         return self.get_status(case_number, device_uid)

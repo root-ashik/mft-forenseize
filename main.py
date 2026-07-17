@@ -14,10 +14,12 @@ from PySide6.QtWidgets import (
     QStackedWidget,
 )
 
+from ui.branding import VISIBLE_APP_NAME, VISIBLE_APP_TAGLINE, VISIBLE_WINDOW_TITLE
 from database.case_manager import list_cases, load_case
 from ui.case_wizard import CaseWizard
 from ui.dashboard import DashboardWindow
 from ui.welcome_screen import WelcomeScreen
+from ui.splash_screen import show_splash
 from core.debug.crash_handler import install_crash_handlers
 from core.debug.safe_ui import install_qt_exception_hook
 
@@ -45,7 +47,7 @@ class MFTProApp(QMainWindow):
     def __init__(self):
         super().__init__()
 
-        self.setWindowTitle("MFT-Pro Forensic Suite")
+        self.setWindowTitle(VISIBLE_WINDOW_TITLE)
         self.resize(1200, 800)
 
         self.current_case = None
@@ -203,11 +205,16 @@ def main():
     install_crash_handlers()
     _warn_missing_whatsapp_decrypt_deps()
     app = QApplication(sys.argv)
+    app.setApplicationName(VISIBLE_APP_NAME)
+    app.setApplicationDisplayName(VISIBLE_APP_NAME)
+    app.setOrganizationName(VISIBLE_APP_NAME)
     app.setQuitOnLastWindowClosed(True)
     install_qt_exception_hook()
     apply_global_theme(app)
 
+    splash = show_splash(app)
     window = MFTProApp()
+    splash.finish_and_close(window)
     window.show()
 
     sys.exit(app.exec())

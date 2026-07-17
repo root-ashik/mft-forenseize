@@ -59,9 +59,13 @@ from ui.pages.contacts_hub import ContactsHubPage
 from ui.pages.device_hub import DeviceHubPage
 from ui.pages.evidence_hub import EvidenceHubPage
 from ui.pages.messages_hub import MessagesHubPage
+from ui.pages.mail_hub import MailHubPage
 from ui.workspace_nav import WorkspaceNavigator
 from ui.evidence_hub_counts import compute_evidence_hub_counts
 from ui.workspace_loading import WorkspaceLoadController, WorkspaceLoadingOverlay
+from ui.mail_viewer import MailViewer
+from ui.reports_view import ReportsView
+from ui.branding import VISIBLE_APP_TAGLINE, VISIBLE_WINDOW_TITLE, apply_brand_title, window_title
 from core.debug.resume_info import build_resume_information
 from core.debug.connector_resume import build_connector_crash_information
 from ui.connector_prompts import prompt_connector_crash_recovery
@@ -173,7 +177,7 @@ class AcquisitionWorker(QObject):
 class DashboardWindow(QMainWindow):
     def __init__(self, case_data=None):
         super().__init__()
-        self.setWindowTitle("MFT-Pro Professional Forensic Suite")
+        self.setWindowTitle(VISIBLE_WINDOW_TITLE)
         self.resize(1440, 860)
         self.setMinimumSize(1180, 720)
         self.current_case = case_data.get("case_number") if case_data else None
@@ -214,6 +218,17 @@ class DashboardWindow(QMainWindow):
         self._refresh_resume_banner()
         self._load_existing_acquisition_summary()
         self._check_connector_crash_recovery()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            self.resize(min(self.width(), available.width()), min(self.height(), available.height()))
+            self.move(
+                available.x() + max(0, (available.width() - self.width()) // 2),
+                available.y() + max(0, (available.height() - self.height()) // 2),
+            )
 
     def _refresh_resume_banner(self) -> None:
         if not self.current_case:
@@ -307,6 +322,8 @@ class DashboardWindow(QMainWindow):
         self.contacts_hub = ContactsHubPage(workspace_shell)
         self.calls_hub = CallsHubPage(workspace_shell)
         self.browser_hub = BrowserHubPage(workspace_shell)
+        self.mail_hub = MailHubPage(workspace_shell)
+        self.reports_page = ReportsView(self.case_data, workspace_shell)
         self.cases_hub = CasesHubPage(workspace_shell)
         self.settings_page = SettingsView(workspace_shell)
 
@@ -322,6 +339,8 @@ class DashboardWindow(QMainWindow):
             ("contacts", self.contacts_hub),
             ("calls", self.calls_hub),
             ("browser", self.browser_hub),
+            ("mail", self.mail_hub),
+            ("reports", self.reports_page),
             ("cases", self.cases_hub),
             ("settings", self.settings_page),
         ):
@@ -340,6 +359,9 @@ class DashboardWindow(QMainWindow):
         self.messages_hub.app_open_requested.connect(self._open_messaging_app)
         self.calls_hub.app_open_requested.connect(self._open_calls_app)
         self.browser_hub.app_open_requested.connect(self._open_browser_app)
+        self.mail_hub.import_requested.connect(self._import_mail_evidence)
+        self.mail_hub.import_path_requested.connect(self._import_mail_path)
+        self.mail_hub.viewer_requested.connect(self._open_mail_viewer)
         self.cases_hub.new_case_requested.connect(self.open_case_dialog)
         self.cases_hub.open_case_requested.connect(self._open_recent_cases_dialog)
         self.cases_hub.close_case_requested.connect(self._close_current_case)
@@ -456,6 +478,8 @@ class DashboardWindow(QMainWindow):
             "contacts": "evidence",
             "calls": "evidence",
             "browser": "evidence",
+            "mail": "evidence",
+            "reports": "dashboard",
             "cases": "cases",
             "settings": "settings",
         }
@@ -482,6 +506,9 @@ class DashboardWindow(QMainWindow):
             return
         if category == "browser_hub":
             self._open_browser_hub()
+            return
+        if category == "mail_hub":
+            self._open_mail_hub()
             return
         label = category.replace("_", " ").title()
         self._open_embedded_evidence(category, source if isinstance(source, str) else None, title=label)
@@ -578,6 +605,82 @@ class DashboardWindow(QMainWindow):
             )
 
         self.browser_hub.set_viewer_factory(_factory)
+
+    def _open_mail_hub(self) -> None:
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case", "Open or create a case first.")
+            return
+
+        def _open() -> None:
+            from core.mail.engine import MailInvestigationEngine
+
+            engine = MailInvestigationEngine(self.current_case)
+            if engine.message_count() > 0:
+                self.navigator.push("mail", "Mail Viewer", params={"viewer": True})
+            else:
+                self.navigator.push("mail", "Mail Investigation")
+
+        self.load_controller.run_deferred("Opening mail investigation…", _open)
+
+    def _open_mail_viewer(self) -> None:
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case", "Open a case first.")
+            return
+
+        def _show() -> None:
+            self.navigator.push("mail", "Mail Viewer", params={"viewer": True})
+
+        self.load_controller.run_deferred("Opening mail viewer…", _show)
+
+    def _embed_mail_viewer(self) -> None:
+        if not self.current_case:
+            return
+
+        def _factory() -> QWidget:
+            return MailViewer(self.current_case, device_uid=self._effective_device_id() or "mail_import")
+
+        self.mail_hub.set_viewer_factory(_factory)
+
+    def _import_mail_evidence(self) -> None:
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case", "Open a case first.")
+            return
+        from PySide6.QtWidgets import QFileDialog
+
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Mail Evidence",
+            "",
+            "Mail Evidence (*.mbox *.eml *.msg *.zip *.mhtml *.mht *.emlx);;All Files (*.*)",
+        )
+        if not path:
+            folder = QFileDialog.getExistingDirectory(self, "Import Mail Folder (Maildir / export)")
+            if not folder:
+                return
+            path = folder
+        self._import_mail_path(path)
+
+    def _import_mail_path(self, path: str) -> None:
+        if not self.current_case:
+            QMessageBox.warning(self, "No Case", "Open a case first.")
+            return
+        if not path:
+            return
+        from ui.mail_import_worker import run_mail_import_async
+
+        def _on_complete(success: bool, message: str) -> None:
+            if success:
+                self.navigator.push("mail", "Mail Viewer", params={"viewer": True})
+            elif message:
+                QMessageBox.warning(self, "Mail Import", message)
+
+        run_mail_import_async(
+            self,
+            case_number=self.current_case,
+            source_path=path,
+            device_uid=self._effective_device_id() or "mail_import",
+            on_complete=_on_complete,
+        )
 
     def _calls_app_title(self, app_key: str) -> str:
         titles = {
@@ -885,6 +988,7 @@ class DashboardWindow(QMainWindow):
         self.evidence_hub.set_count_provider(self._evidence_category_counts)
         self.contacts_hub.set_view_factory(self._build_contacts_widget)
         self.acquisition_hub.set_log_provider(lambda: self.logs.toPlainText() if hasattr(self, "logs") else "")
+        self._embed_mail_viewer()
 
     def _refresh_case_integrity(self, case_number: str) -> None:
         def _worker():
@@ -1002,6 +1106,19 @@ class DashboardWindow(QMainWindow):
             self.calls_hub.show_app_picker()
         if page_id == "browser" and not params.get("app"):
             self.browser_hub.show_app_picker()
+        if page_id == "mail":
+            if params.get("viewer"):
+                self._embed_mail_viewer()
+                self.mail_hub.show_viewer()
+            else:
+                try:
+                    from core.mail.engine import MailInvestigationEngine
+
+                    count = MailInvestigationEngine(self.current_case).message_count() if self.current_case else 0
+                except Exception:
+                    count = 0
+                self.mail_hub.set_indexed_count(count)
+                self.mail_hub.show_picker()
         if page_id == "evidence_hub":
             QTimer.singleShot(0, self._refresh_evidence_counts_async)
         if page_id == "cases":
@@ -1107,9 +1224,9 @@ class DashboardWindow(QMainWindow):
 
         header = QHBoxLayout()
         title_block = QVBoxLayout()
-        title = QLabel("Forensic Dashboard")
-        title.setObjectName("page-title")
-        subtitle = QLabel("Case status, device readiness, and acquisition controls.")
+        title = QLabel()
+        apply_brand_title(title, size_pt=28)
+        subtitle = QLabel(f"{VISIBLE_APP_TAGLINE} — Case status, device readiness, and investigation controls.")
         subtitle.setObjectName("subtitle")
         title_block.addWidget(title)
         title_block.addWidget(subtitle)
@@ -1119,6 +1236,8 @@ class DashboardWindow(QMainWindow):
         self.check_device_btn.clicked.connect(self.check_device)
         header.addWidget(self.check_device_btn)
         layout.addLayout(header)
+
+        layout.addWidget(self._create_workspace_shortcuts_card())
 
         top_grid = QGridLayout()
         top_grid.setHorizontalSpacing(16)
@@ -1133,6 +1252,30 @@ class DashboardWindow(QMainWindow):
         layout.addStretch()
         scroll_area.setWidget(page)
         return scroll_area
+
+    def _create_workspace_shortcuts_card(self):
+        card = self._card("Investigation Workspace")
+        row = QHBoxLayout()
+        acquisition_btn = QPushButton("Device Acquisition")
+        acquisition_btn.setObjectName("primary-btn")
+        acquisition_btn.setMinimumHeight(44)
+        acquisition_btn.clicked.connect(lambda: self.load_controller.run_deferred("Opening acquisition…", lambda: self.navigator.replace_root("acquisition", "Acquisition")))
+        evidence_btn = QPushButton("Evidence Viewer")
+        evidence_btn.setObjectName("action-btn")
+        evidence_btn.setMinimumHeight(44)
+        evidence_btn.clicked.connect(self.open_evidence_viewer)
+        mail_btn = QPushButton("Mail Viewer")
+        mail_btn.setObjectName("action-btn")
+        mail_btn.setMinimumHeight(44)
+        mail_btn.clicked.connect(self._open_mail_viewer)
+        reports_btn = QPushButton("Reports")
+        reports_btn.setMinimumHeight(44)
+        reports_btn.clicked.connect(lambda: self.load_controller.run_deferred("Opening reports…", lambda: self.navigator.replace_root("reports", "Reports")))
+        for button in (acquisition_btn, evidence_btn, mail_btn, reports_btn):
+            row.addWidget(button)
+        row.addStretch()
+        card.layout().addLayout(row)
+        return card
 
     def _create_case_info_card(self):
         card = self._card("Case Information")
@@ -1667,6 +1810,8 @@ class DashboardWindow(QMainWindow):
         if self._active_wizard is not None:
             try:
                 self._active_wizard.stop_acquisition_telemetry()
+                if hasattr(self._active_wizard, "try_show_completion_from_disk"):
+                    self._active_wizard.try_show_completion_from_disk()
                 self._active_wizard.reject()
             except Exception:
                 pass

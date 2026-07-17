@@ -791,9 +791,11 @@ class AcquisitionEngine:
                 stage_percent = self._plan_progress.stage_percent()
             elif self._weighted_progress is not None:
                 runtime_context.update(progress_percent=self._weighted_progress.percent())
+                stage_files_done = getattr(telemetry, "stage_files_done", 0) or telemetry.files_done
+                stage_files_total = getattr(telemetry, "stage_files_total", 0) or telemetry.files_total
                 intra = self._weighted_progress.update_intra_stage(
-                    files_done=telemetry.files_done,
-                    files_total=telemetry.files_total,
+                    files_done=stage_files_done,
+                    files_total=stage_files_total,
                     bytes_done=telemetry.bytes_done,
                     bytes_total=telemetry.bytes_total,
                 )
@@ -859,6 +861,8 @@ class AcquisitionEngine:
                     current_artifact=telemetry.current_artifact,
                     elapsed_seconds=telemetry.elapsed_seconds,
                     transferred_files=telemetry.files_done,
+                    stage_files_done=getattr(telemetry, "stage_files_done", 0),
+                    stage_files_total=getattr(telemetry, "stage_files_total", 0),
                 )
                 try:
                     telemetry_callback(bridged)
@@ -868,11 +872,12 @@ class AcquisitionEngine:
         telemetry_tracker = TelemetryTracker(
             stage_count=len(stage_names),
             telemetry_callback=_telemetry_bridge,
-            min_interval_seconds=0.2,
+            min_interval_seconds=0.45,
         )
         telemetry_tracker.set_totals(files_total=discovered_files_total, bytes_total=discovered_bytes_total)
         telemetry_tracker.folders_discovered = len(discovery_inventory.get("entries") or [])
         self.context.report_file_progress = telemetry_tracker.report_file
+        self.context.set_stage_files_total = telemetry_tracker.set_stage_files_total
 
         connector_result: Optional[Dict[str, Any]] = None
         connector_holder: Dict[str, Any] = {}

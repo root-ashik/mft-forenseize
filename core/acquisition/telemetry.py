@@ -37,6 +37,8 @@ class ProgressTelemetry:
     current_artifact: str = ""
     elapsed_seconds: float = 0.0
     transferred_files: int = 0
+    stage_files_done: int = 0
+    stage_files_total: int = 0
     overall_stage: str = ""
     stage_percent: int = 0
     last_completed_collector: str = ""
@@ -65,6 +67,8 @@ class TelemetryTracker:
         self.bytes_done = 0
         self.files_total = 0
         self.files_done = 0
+        self.stage_files_total = 0
+        self.stage_files_done = 0
         self.current_stage_number = 0
         self.current_stage_label = ""
         self.current_file = ""
@@ -92,10 +96,19 @@ class TelemetryTracker:
         self.current_stage_label = stage_label
         self.current_stage = stage_label
         self.current_application = application or stage_label
+        self.stage_files_done = 0
+        self.stage_files_total = 0
         self._emit(force=True, message=f"Starting {stage_label}")
+
+    def set_stage_files_total(self, files_total: int) -> None:
+        n = max(int(files_total or 0), 0)
+        if n != self.stage_files_total:
+            self.stage_files_done = 0
+        self.stage_files_total = n
 
     def report_file(self, file_size_bytes: int, current_file: str = "") -> None:
         self.files_done += 1
+        self.stage_files_done += 1
         self.bytes_done += max(file_size_bytes, 0)
         if current_file:
             self.current_file = current_file
@@ -129,18 +142,26 @@ class TelemetryTracker:
             percent = int((self.bytes_done / self.bytes_total) * 100) if self.bytes_total else 0
             percent = max(0, min(percent, 100))
 
+        stage_total = self.stage_files_total or self.files_total
+        stage_done = self.stage_files_done if self.stage_files_total else self.files_done
+        progress_message = (
+            f"{self.current_stage_label}: {stage_done}/{stage_total} files"
+            if stage_total
+            else f"{self.current_stage_label}: {self.files_done} files"
+        )
+
         telemetry = ProgressTelemetry(
             stage_number=self.current_stage_number,
             stage_count=self.stage_count,
             collector=self.current_stage_label,
             files_done=self.files_done,
-            files_total=self.files_total,
+            files_total=max(self.files_total, stage_total),
             bytes_done=self.bytes_done,
             bytes_total=self.bytes_total,
             speed_bytes_per_sec=speed,
             eta_seconds=eta_seconds,
             percent=percent,
-            message=message or f"{self.current_stage_label}: {self.files_done}/{self.files_total} files",
+            message=message or progress_message,
             phase="execute_acquisition",
             current_file=self.current_file,
             folders_discovered=self.folders_discovered,
@@ -149,6 +170,8 @@ class TelemetryTracker:
             current_artifact=self.current_artifact,
             elapsed_seconds=round(elapsed, 2),
             transferred_files=self.files_done,
+            stage_files_done=self.stage_files_done,
+            stage_files_total=self.stage_files_total,
         )
 
         try:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from time import perf_counter
 from typing import Callable, Optional, TypeVar
 
-from PySide6.QtCore import QThread, QTimer, Qt, SignalInstance
+from PySide6.QtCore import QThread, QTimer, Qt, Signal, SignalInstance
 from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
@@ -22,12 +22,15 @@ from ui.qt_helpers import connect_queued
 STALL_HINT_SECONDS = 45
 STALL_PROMPT_SECONDS = 180
 THREAD_JOIN_MS = 3000
+CANCEL_FORCE_CLOSE_MS = THREAD_JOIN_MS + 500
 
 T = TypeVar("T", bound=QThread)
 
 
 class CancellableProgressDialog(QDialog):
     """Progress UI the user can cancel when a background task appears stuck."""
+
+    cancel_confirmed = Signal()
 
     def __init__(self, title: str, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -67,10 +70,13 @@ class CancellableProgressDialog(QDialog):
         return self._cancel_requested
 
     def _request_cancel(self) -> None:
+        if self._cancel_requested:
+            return
         self._cancel_requested = True
         self._cancel_btn.setEnabled(False)
         self._status_label.setText("Cancelling…")
         self._detail_label.setText("Stopping background work. The app will stay open.")
+        self.cancel_confirmed.emit()
 
     def update_progress(self, percent: int, status: str, detail: str = "") -> None:
         value = max(0, min(100, int(percent)))
@@ -90,13 +96,24 @@ class CancellableProgressDialog(QDialog):
             return
         elapsed = int(perf_counter() - self._started_at)
         stalled = int(self.seconds_since_progress())
+        base = self._last_detail or "Working in the background."
         if stalled >= STALL_HINT_SECONDS:
-            base = self._last_detail or "Still working…"
-            self._detail_label.setText(
-                f"{base}\nElapsed: {elapsed}s — no update for {stalled}s (click Cancel to stop)"
-            )
+            if self._last_percent >= 75:
+                self._detail_label.setText(
+                    f"{base}\nStill saving — large chat databases can take several minutes "
+                    f"({elapsed}s elapsed)"
+                )
+            else:
+                detail = self._last_detail or ""
+                if "mbox" in detail.lower() or "indexed" in detail.lower():
+                    self._detail_label.setText(
+                        f"{base}\nLarge mail archives can take several minutes ({elapsed}s elapsed)"
+                    )
+                else:
+                    self._detail_label.setText(
+                        f"{base}\nElapsed: {elapsed}s — no update for {stalled}s (click Cancel to stop)"
+                    )
         elif self._last_percent > 0:
-            base = self._last_detail or "Working in the background."
             self._detail_label.setText(f"{base}\nElapsed: {elapsed}s")
 
     def _format_detail(self) -> str:
@@ -119,7 +136,7 @@ class CancellableProgressDialog(QDialog):
                 event.ignore()
                 return
             self._request_cancel()
-        super().closeEvent(event)
+        event.accept()
 
 
 def run_cancellable_background_task(
@@ -187,38 +204,56 @@ def run_cancellable_background_task(
     cancel_timer.start()
     timers.append(cancel_timer)
 
-    dialog._cancel_btn.clicked.connect(thread.requestInterruption)
-
     finished = {"value": False}
-
-    def _on_progress(percent: int, status: str, detail: str = "") -> None:
-        if dialog.cancel_requested:
-            thread.requestInterruption()
-            return
-        dialog.update_progress(percent, status, detail)
+    cancel_force_timer: Optional[QTimer] = None
 
     def _finish(success: bool, message: str) -> None:
         if finished["value"]:
             return
         finished["value"] = True
         _stop_timers()
+        if cancel_force_timer is not None:
+            cancel_force_timer.stop()
         cancelled = dialog.cancel_requested
         if thread.isRunning():
             thread.requestInterruption()
             thread.wait(THREAD_JOIN_MS)
-        dialog.close()
+        if dialog.isVisible():
+            dialog.close()
         thread.deleteLater()
 
         if cancelled:
             on_complete(False, message or "Task cancelled.", True)
             return
         if success:
-            dialog.update_progress(100, "Complete", message)
             if show_success_dialog and message:
                 QMessageBox.information(parent, success_title or title, message)
         elif message:
             QMessageBox.warning(parent, title, message)
         on_complete(success, message, cancelled)
+
+    def _schedule_force_cancel_finish() -> None:
+        nonlocal cancel_force_timer
+        if finished["value"] or not dialog.cancel_requested:
+            return
+        if cancel_force_timer is None:
+            cancel_force_timer = QTimer(dialog)
+            cancel_force_timer.setSingleShot(True)
+            cancel_force_timer.timeout.connect(lambda: _finish(False, "Task cancelled."))
+        if not cancel_force_timer.isActive():
+            cancel_force_timer.start(CANCEL_FORCE_CLOSE_MS)
+
+    def _on_cancel_confirmed() -> None:
+        thread.requestInterruption()
+        _schedule_force_cancel_finish()
+
+    connect_queued(dialog.cancel_confirmed, _on_cancel_confirmed)
+
+    def _on_progress(percent: int, status: str, detail: str = "") -> None:
+        if dialog.cancel_requested:
+            thread.requestInterruption()
+            return
+        dialog.update_progress(percent, status, detail)
 
     connect_queued(progress_signal, _on_progress)
     connect_queued(completed_signal, _finish)

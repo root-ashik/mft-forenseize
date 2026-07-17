@@ -35,6 +35,7 @@ def compute_evidence_hub_counts(
         "documents",
         "messages",
         "browser",
+        "mail",
         "applications",
         "contacts",
         "calls",
@@ -59,6 +60,8 @@ def compute_evidence_hub_counts(
             mapped["messages"] = mapped.get("messages", 0) + count
         elif "browser" in lower:
             mapped["browser"] = mapped.get("browser", 0) + count
+        elif "mail" in lower or "email" in lower:
+            mapped["mail"] = mapped.get("mail", 0) + count
         elif "contact" in lower:
             mapped["contacts"] = mapped.get("contacts", 0) + count
         elif "call" in lower:
@@ -88,6 +91,9 @@ def compute_evidence_hub_counts(
             _call_logs_count(evidence_root, case_number=case_number, device_uid=device_uid),
         )
         mapped["browser"] = max(mapped.get("browser", 0), _browser_artifact_count(case_number, device_uid))
+        mapped["mail"] = max(mapped.get("mail", 0), _mail_message_count(case_number))
+    else:
+        mapped["mail"] = max(mapped.get("mail", 0), _mail_message_count(case_number))
 
     if progress is not None:
         progress(4, 5, "Counting bookmarks…")
@@ -147,6 +153,15 @@ def _browser_artifact_count(case_number: str, device_uid: Optional[str]) -> int:
         return BrowserSearchRepository().count(
             BrowserSearchFilters(case_number=case_number, device_uid=device_uid)
         )
+    except Exception:
+        return 0
+
+
+def _mail_message_count(case_number: str) -> int:
+    try:
+        from core.mail.mail_store import MailStore
+
+        return MailStore(case_number).count_messages()
     except Exception:
         return 0
 

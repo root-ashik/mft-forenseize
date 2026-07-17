@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, Protocol
 from core.acquisition.base import BaseCollector
 from core.browser.chromium_config import BrowserArtifactTarget, BrowserPackageConfig, chromium_artifact_targets
 from core.browser.firefox_config import FirefoxPackageConfig, firefox_artifact_targets
+from core.utils.binary_validation import is_adb_error_stub, is_sqlite_file
 
 
 class _ArtifactConfig(Protocol):
@@ -80,16 +81,42 @@ class BrowserCollector(BaseCollector):
                         stage_label=target.label,
                         source_hint=f"{package_name}:{remote_path}",
                     ) and len(self.ctx.evidence_index) > before_count:
-                        pulled_any = True
+                        if self._scrub_invalid_browser_stubs(local_staging, target.label, errors):
+                            pulled_any = True
                         continue
                 if self._pull_via_run_as(remote_path, package_name, local_staging, target.label):
-                    pulled_any = True
+                    if self._scrub_invalid_browser_stubs(local_staging, target.label, errors):
+                        pulled_any = True
             except Exception as exc:
                 errors.append(f"{remote_path}: {exc}")
                 self.ctx.diagnostic("WARNING", f"{self.label} artifact unavailable: {remote_path} :: {exc}")
         if pulled_any:
             return {"status": "success", "evidence_subfolder": target.evidence_subfolder, "errors": errors}
         return {"status": "inaccessible", "evidence_subfolder": target.evidence_subfolder, "errors": errors}
+
+    def _scrub_invalid_browser_stubs(self, staging_dir: Path, label: str, errors: List[str]) -> bool:
+        """Remove ADB error stubs that were saved as database files. Returns True if any valid files remain."""
+        if not staging_dir.exists():
+            return False
+        valid_remaining = False
+        for candidate in staging_dir.rglob("*"):
+            if not candidate.is_file():
+                continue
+            if candidate.name.endswith(("-wal", "-shm", "-journal")):
+                continue
+            if is_adb_error_stub(candidate) or (
+                candidate.name in {"History", "Cookies", "Web Data", "Login Data", "Favicons", "Bookmarks"}
+                and not is_sqlite_file(candidate)
+            ):
+                errors.append(f"{candidate.name}: invalid database (sandbox not accessible)")
+                self.ctx.diagnostic("WARNING", f"{self.label}: removed invalid stub {candidate.name}")
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
+            else:
+                valid_remaining = True
+        return valid_remaining
 
     def _pull_via_run_as(self, remote_path: str, package_name: str, local_staging: Path, label: str) -> bool:
         prefix = f"/data/data/{package_name}/"
@@ -116,6 +143,13 @@ class BrowserCollector(BaseCollector):
                 relative_path=relative_path,
                 destination=destination,
             ):
+                return False
+            if not is_valid_acquired_binary(destination, expect_sqlite=True):
+                destination.unlink(missing_ok=True)
+                self.ctx.diagnostic(
+                    "WARNING",
+                    f"{self.label}: run-as returned invalid database stub for {relative_path}",
+                )
                 return False
             self._append_evidence_index_entry(
                 destination,

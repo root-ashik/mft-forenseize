@@ -21,12 +21,13 @@ from core.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-POLL_INTERVAL_MS = 250
-WATCHDOG_INTERVAL_MS = 1000
-PROGRESS_MIN_INTERVAL_SEC = 0.25  # max 4 updates/sec
-LOG_MIN_INTERVAL_SEC = 0.35  # max ~3 log batches/sec
-MAX_LOG_LINES = 300
-MAX_LOG_LINES_PER_FLUSH = 5
+POLL_INTERVAL_MS = 400
+WATCHDOG_INTERVAL_MS = 2000
+PROGRESS_MIN_INTERVAL_SEC = 0.4  # max ~2.5 updates/sec
+LOG_MIN_INTERVAL_SEC = 0.5  # max 2 log batches/sec
+MAX_LOG_LINES = 200
+MAX_LOG_LINES_PER_FLUSH = 8
+MAX_PENDING_LOG_LINES = 400
 
 
 class AcquisitionTelemetryController(QObject):
@@ -86,69 +87,70 @@ class AcquisitionTelemetryController(QObject):
         now = perf_counter()
         self._last_backend_timestamp = batch.backend_timestamp
 
-        if batch.progress is not None and now - self._last_progress_apply >= PROGRESS_MIN_INTERVAL_SEC:
-            percent, detail = batch.progress
-            self._progress_bar.setValue(max(0, min(100, int(percent))))
-            if detail:
-                self._status_label.setText(detail)
-            self._mark_ui_updated(now)
-            self._last_progress_apply = now
-
-        if batch.telemetry is not None and now - self._last_progress_apply >= PROGRESS_MIN_INTERVAL_SEC:
-            self._apply_telemetry(batch.telemetry)
-            self._mark_ui_updated(now)
-            self._last_progress_apply = now
-
         if batch.logs:
             self._pending_logs.extend(line for line in batch.logs if self._should_display_log(line))
+            while len(self._pending_logs) > MAX_PENDING_LOG_LINES:
+                self._pending_logs.popleft()
+            for line in batch.logs:
+                upper = line.upper()
+                if "EXTRACTION COMPLETE" in upper or "ACQUISITION COMPLETED" in upper:
+                    self._progress_bar.setValue(100)
+                    self._status_label.setText("✓ Acquisition complete — click Finish")
+                    break
+
+        progress_ready = now - self._last_progress_apply >= PROGRESS_MIN_INTERVAL_SEC
+        if progress_ready:
+            if batch.telemetry is not None:
+                self._apply_telemetry(batch.telemetry)
+                self._mark_ui_updated(now)
+                self._last_progress_apply = now
+            elif batch.progress is not None:
+                percent, detail = batch.progress
+                self._progress_bar.setValue(max(0, min(100, int(percent))))
+                if detail:
+                    self._status_label.setText(detail)
+                self._mark_ui_updated(now)
+                self._last_progress_apply = now
+
         self._flush_pending_logs()
 
     def _apply_telemetry(self, telemetry: object) -> None:
         percent = int(getattr(telemetry, "percent", 0) or 0)
         self._progress_bar.setValue(max(0, min(100, percent)))
 
-        current_file = str(getattr(telemetry, "current_file", "") or "")
-        if current_file:
-            if current_file != self._last_file_displayed:
-                self._last_file_displayed = current_file
-            file_line = self._last_file_displayed
-        else:
-            file_line = ""
-
-        bytes_done = int(getattr(telemetry, "bytes_done", 0) or 0)
-        bytes_total = int(getattr(telemetry, "bytes_total", 0) or 0)
-        remaining_bytes = max(bytes_total - bytes_done, 0)
-
-        overall_stage = getattr(telemetry, "overall_stage", "") or getattr(telemetry, "phase", "acquisition")
-        stage_percent = getattr(telemetry, "stage_percent", None)
-        speed = float(getattr(telemetry, "speed_bytes_per_sec", 0) or 0)
-        eta = getattr(telemetry, "eta_seconds", None)
+        stage_files_done = int(getattr(telemetry, "stage_files_done", 0) or 0)
+        stage_files_total = int(getattr(telemetry, "stage_files_total", 0) or 0)
         files_done = int(getattr(telemetry, "files_done", 0) or 0)
         files_total = int(getattr(telemetry, "files_total", 0) or 0)
-        transferred = int(getattr(telemetry, "transferred_files", files_done) or files_done)
+        if stage_files_total:
+            files_line = f"{stage_files_done}/{stage_files_total} files"
+        elif files_total:
+            files_line = f"{files_done}/{files_total} files"
+        else:
+            files_line = f"{files_done} files"
 
-        lines = [
-            f"Overall progress: {percent}%",
-            f"Current stage: {overall_stage}" + (f" ({stage_percent}%)" if stage_percent is not None else ""),
-            f"Current collector: {getattr(telemetry, 'collector', '') or getattr(telemetry, 'current_application', '') or '—'}",
-            f"Current artifact: {getattr(telemetry, 'current_artifact', '') or '—'}",
-            f"Current file: {file_line or '—'}",
-            f"Last completed: {getattr(telemetry, 'last_completed_collector', '') or '—'}",
-            f"Elapsed: {float(getattr(telemetry, 'elapsed_seconds', 0) or 0):.0f}s",
-            f"Transferred files: {transferred}/{files_total or '—'}",
-            f"Transferred bytes: {bytes_done / (1024 * 1024):.1f} MB"
-            + (f" / {bytes_total / (1024 * 1024):.1f} MB" if bytes_total else ""),
-            f"Speed: {speed / (1024 * 1024):.2f} MB/s" if speed else "Speed: —",
-            f"ETA: {int(eta)}s" if eta else "ETA: —",
-            f"Remaining: {remaining_bytes / (1024 * 1024):.1f} MB",
-        ]
-        self._status_label.setText("\n".join(lines))
+        collector = (
+            getattr(telemetry, "collector", "")
+            or getattr(telemetry, "current_application", "")
+            or "Acquisition"
+        )
+        message = str(getattr(telemetry, "message", "") or "").strip()
+        elapsed = float(getattr(telemetry, "elapsed_seconds", 0) or 0)
+
+        status = f"{percent}% — {collector}: {files_line} ({elapsed:.0f}s elapsed)"
+        if message and message not in status:
+            status = f"{status}\n{message}"
+        self._status_label.setText(status)
 
     def _should_display_log(self, line: str) -> bool:
         upper = line.upper()
         if "ADB START" in upper or "ADB ERROR" in upper or "ADB END" in upper or "ADB TIMEOUT" in upper:
             return False
         if "DISCOVERY INVENTORY START" in upper or "DISCOVERY INVENTORY END" in upper:
+            return False
+        if "EXTRACTING " in upper and " -> " in line:
+            return False
+        if upper.startswith("[INFO] MEDIA: PULL PATH"):
             return False
         return True
 
@@ -165,28 +167,36 @@ class AcquisitionTelemetryController(QObject):
             if not force and len(lines_to_apply) >= MAX_LOG_LINES_PER_FLUSH:
                 break
 
-        for line in lines_to_apply:
-            if self._log_edit is not None and self._log_line_count < MAX_LOG_LINES:
-                self._log_edit.append(line)
-                self._log_line_count += 1
-            elif self._log_edit is not None and self._log_line_count >= MAX_LOG_LINES:
-                self._trim_log_view()
-                self._log_edit.append(line)
+        if not lines_to_apply:
+            return
 
-        if lines_to_apply:
-            self._mark_ui_updated(now)
-            self._last_log_apply = now
+        if self._log_edit is not None:
+            self._log_edit.setUpdatesEnabled(False)
+            try:
+                for line in lines_to_apply:
+                    self._log_edit.append(line)
+                if self._log_edit.document().blockCount() > MAX_LOG_LINES:
+                    self._trim_log_view()
+            finally:
+                self._log_edit.setUpdatesEnabled(True)
+
+        self._mark_ui_updated(now)
+        self._last_log_apply = now
 
     def _trim_log_view(self) -> None:
         if self._log_edit is None:
             return
         document = self._log_edit.document()
-        while document.blockCount() > MAX_LOG_LINES:
-            cursor = QTextCursor(document.firstBlock())
-            cursor.select(QTextCursor.SelectionType.BlockUnderCursor)
-            cursor.removeSelectedText()
-            cursor.deletePreviousChar()
-        self._log_line_count = min(document.blockCount(), MAX_LOG_LINES)
+        excess = document.blockCount() - MAX_LOG_LINES
+        if excess <= 0:
+            return
+        cursor = QTextCursor(document.firstBlock())
+        for _ in range(excess):
+            if not cursor.movePosition(QTextCursor.MoveOperation.NextBlock):
+                break
+        cursor.movePosition(QTextCursor.MoveOperation.Start, QTextCursor.MoveMode.KeepAnchor)
+        cursor.removeSelectedText()
+        self._log_line_count = document.blockCount()
 
     def _mark_ui_updated(self, timestamp: float) -> None:
         self._ui_timestamp = timestamp

@@ -28,10 +28,12 @@ QFrame#panel {
     border: none;
 }
 
-QLabel#app-title {
+QLabel#app-title,
+QLabel#brand-title {
     color: #FFFFFF;
     font-size: 24px;
     font-weight: 700;
+    letter-spacing: 1px;
 }
 
 QLabel#page-title {
@@ -74,12 +76,12 @@ QLabel#metric-value {
 }
 
 QLabel#logo-mark {
-    background-color: #0A2342;
-    color: #FFFFFF;
-    border: 1px solid #17395C;
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0A2342, stop:1 #17395C);
+    color: #4DA3FF;
+    border: 1px solid #2F6DF6;
     border-radius: 16px;
-    font-size: 26px;
-    font-weight: 700;
+    font-size: 28px;
+    font-weight: 800;
 }
 
 QLabel#badge {

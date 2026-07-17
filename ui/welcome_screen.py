@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from database.case_manager import list_cases
+from ui.branding import VISIBLE_APP_MOTTO, VISIBLE_APP_TAGLINE, apply_brand_title
 
 
 class WelcomeScreen(QWidget):
@@ -31,19 +32,22 @@ class WelcomeScreen(QWidget):
         brand = QVBoxLayout()
 
         logo_row = QHBoxLayout()
-        logo_mark = QLabel("M")
+        logo_mark = QLabel("4")
         logo_mark.setObjectName("logo-mark")
         logo_mark.setFixedSize(52, 52)
         logo_mark.setAlignment(Qt.AlignCenter)
-        logo_row.addWidget(logo_mark)
 
         title_block = QVBoxLayout()
-        title = QLabel("MFT-Pro")
-        title.setObjectName("app-title")
-        subtitle = QLabel("Mobile Forensic Investigation Platform")
+        title = QLabel()
+        apply_brand_title(title, size_pt=30)
+        subtitle = QLabel(VISIBLE_APP_TAGLINE)
         subtitle.setObjectName("subtitle")
+        motto = QLabel(VISIBLE_APP_MOTTO)
+        motto.setObjectName("muted")
         title_block.addWidget(title)
         title_block.addWidget(subtitle)
+        title_block.addWidget(motto)
+        logo_row.addWidget(logo_mark)
         logo_row.addLayout(title_block)
         logo_row.addStretch()
         brand.addLayout(logo_row)

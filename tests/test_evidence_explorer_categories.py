@@ -76,6 +76,23 @@ class ArtifactCategoryTests(unittest.TestCase):
         self.assertTrue(kwargs.get("deleted_or_recovered"))
         self.assertIn("mp4", kwargs["extension_in"])
 
+    def test_audio_downloads_source_filters_non_audio_files(self) -> None:
+        scope = scope_for_source("audio", "downloads")
+        kwargs = apply_artifact_scope_to_query_kwargs(scope, {})
+        self.assertEqual(kwargs.get("category"), "Downloads")
+        self.assertIn("extension_in", kwargs)
+        self.assertIn("mp3", kwargs["extension_in"])
+        self.assertNotIn("zip", kwargs["extension_in"])
+
+    def test_audio_downloads_query_builder_applies_extension_filter(self) -> None:
+        from ui.evidence_viewer.query_builder import build_evidence_query_kwargs
+
+        scope = scope_for_source("audio", "downloads")
+        kwargs = build_evidence_query_kwargs(scope=scope)
+        self.assertEqual(kwargs.get("category"), "Downloads")
+        self.assertIn("mp3", kwargs.get("extension_in", []))
+        self.assertNotIn("zip", kwargs.get("extension_in", []))
+
     def test_deleted_sources_include_all_file_types(self) -> None:
         counts = {
             "_deleted_or_recovered_count": 12,

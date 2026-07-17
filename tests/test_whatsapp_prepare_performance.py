@@ -132,7 +132,7 @@ class ConversationBuilderBatchTests(unittest.TestCase):
                 builder.message_repository, "insert_many", wraps=builder.message_repository.insert_many
             ) as batch_mock:
                 result = builder.store(parsed, lightweight=True)
-            batch_mock.assert_called_once()
+            self.assertGreaterEqual(batch_mock.call_count, 1)
             self.assertEqual(result.new_messages, 10)
 
 

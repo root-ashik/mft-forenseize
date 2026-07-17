@@ -58,6 +58,12 @@ class BrowserPrepareThread(QThread):
 
     def run(self) -> None:
         try:
+            if self.isInterruptionRequested():
+                self.completed.emit(False, "Cancelled")
+                return
+
+            self.progress.emit(2, "Preparing browser data", "Checking indexed artifacts…")
+
             from core.browser.bootstrap import create_browser_engine
             from core.browser.parser_base import ParserContext
             from ui.whatsapp_backup_prepare import evidence_root_for_device
@@ -67,16 +73,23 @@ class BrowserPrepareThread(QThread):
                 self.completed.emit(False, "No acquired evidence found for this device.")
                 return
 
+            if self.isInterruptionRequested():
+                self.completed.emit(False, "Cancelled")
+                return
+
             if not self.force_parse and _browser_data_loaded(
                 self.case_number,
                 self.device_uid,
                 app_key=self.app_key,
                 db_path=self.db_path,
             ):
+                self.progress.emit(100, "Browser data ready", "Using indexed artifacts.")
                 self.completed.emit(True, "")
                 return
 
             def _progress(percent: int, status: str, detail: str = "") -> None:
+                if self.isInterruptionRequested():
+                    return
                 self.progress.emit(percent, status, detail)
 
             engine = create_browser_engine(db_path=self.db_path)
@@ -92,6 +105,9 @@ class BrowserPrepareThread(QThread):
             new_artifacts = 0
             last_error = ""
             for index, key in enumerate(parser_keys):
+                if self.isInterruptionRequested():
+                    self.completed.emit(False, "Cancelled")
+                    return
                 _progress(
                     10 + int(80 * index / max(1, len(parser_keys))),
                     f"Parsing {key.title()}",
@@ -105,6 +121,10 @@ class BrowserPrepareThread(QThread):
                     last_error = str(exc)
                     continue
 
+            if self.isInterruptionRequested():
+                self.completed.emit(False, "Cancelled")
+                return
+
             if processed == 0 and not _browser_data_loaded(
                 self.case_number,
                 self.device_uid,
@@ -117,6 +137,7 @@ class BrowserPrepareThread(QThread):
                 )
                 self.completed.emit(False, detail)
                 return
+            self.progress.emit(100, "Browser data ready", "Indexed artifacts loaded.")
             self.completed.emit(True, "")
         except Exception as exc:
             self.completed.emit(False, str(exc))
@@ -146,7 +167,9 @@ def run_browser_prepare_async(
         parent=parent,
     )
 
-    def _wrapped_complete(success: bool, message: str, _cancelled: bool) -> None:
+    def _wrapped_complete(success: bool, message: str, cancelled: bool) -> None:
+        if cancelled:
+            return
         on_complete(success, message)
 
     run_cancellable_background_task(

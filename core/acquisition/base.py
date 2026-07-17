@@ -106,6 +106,8 @@ class CollectorContext:
     emit_pipeline_message: Optional[Callable[[str], None]] = None
     #: Emit live messages during the acquisition stage (15–75% band).
     emit_acquisition_message: Optional[Callable[[str], None]] = None
+    #: Set expected file count for the current collector folder pull.
+    set_stage_files_total: Optional[Callable[[int], None]] = None
 
 
 class BaseCollector:
@@ -435,6 +437,11 @@ class BaseCollector:
                 return True
 
             file_count = len(files)
+            if self.ctx.set_stage_files_total is not None:
+                try:
+                    self.ctx.set_stage_files_total(file_count)
+                except Exception:
+                    pass
             self.ctx.diagnostic("INFO", f"Large folder check stage={stage_name} files={file_count}")
             for index, remote_file in enumerate(files, start=1):
                 relative_path = Path(remote_file)
@@ -462,7 +469,8 @@ class BaseCollector:
                         continue
 
                 local_file.parent.mkdir(parents=True, exist_ok=True)
-                self.ctx.diagnostic("INFO", f"Extracting {stage_name} [{index}/{file_count}] -> {remote_file}")
+                if index == 1 or index == file_count or index % 25 == 0:
+                    self.ctx.diagnostic("INFO", f"Extracting {stage_name} [{index}/{file_count}] -> {remote_file}")
                 if self.ctx.set_progress_context is not None:
                     try:
                         self.ctx.set_progress_context(stage_name, self.label, Path(remote_file).name)

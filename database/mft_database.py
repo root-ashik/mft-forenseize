@@ -10,8 +10,9 @@ class MFTDatabase:
         self._initialize_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
         return conn
 
     def _initialize_schema(self) -> None:
@@ -1078,6 +1079,15 @@ class MFTDatabase:
 
 
 mft_db = MFTDatabase()
+
+
+def resolve_db_path(db_path: Optional[str | MFTDatabase] = None) -> Optional[str]:
+    """Normalize repository ``db_path`` arguments to a filesystem path string."""
+    if db_path is None:
+        return None
+    if isinstance(db_path, MFTDatabase):
+        return str(db_path.db_path)
+    return str(db_path)
 
 
 def get_db() -> MFTDatabase:

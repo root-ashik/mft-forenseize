@@ -9,4 +9,4 @@ sqlite-utils
 wa-crypt-tools
 pycryptodomex
 protobuf
-javaobj-py3
+extract-msg

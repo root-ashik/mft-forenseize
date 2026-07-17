@@ -160,27 +160,31 @@ class TrailBuilder:
         updated = 0
         trails_built: List[ForensicTrail] = []
 
-        for cluster_events in clusters:
-            trail = self._build_trail_from_cluster(
-                cluster_events, case_number, device_uid, duplicate_hashes=duplicate_hashes
-            )
-            if trail is None:
-                continue
-            resolved_device = device_uid or cluster_events[0].get("device_uid", "")
-            trail = self._correlation.enrich_trail(trail, case_number, resolved_device)
-            row, was_created = self._repository.upsert_trail(
-                trail.to_trail_fields(case_number, resolved_device)
-            )
-            trail.trail_id = row["trail_id"]
-            self._repository.replace_trail_steps(trail.trail_id, [step.to_fields() for step in trail.steps])
-            self._repository.replace_trail_links(
-                trail.trail_id, [link.to_fields() for link in trail.artifact_links]
-            )
-            trails_built.append(trail)
-            if was_created:
-                created += 1
-            else:
-                updated += 1
+        self._correlation.begin_batch(case_number, device_uid)
+        try:
+            for cluster_events in clusters:
+                trail = self._build_trail_from_cluster(
+                    cluster_events, case_number, device_uid, duplicate_hashes=duplicate_hashes
+                )
+                if trail is None:
+                    continue
+                resolved_device = device_uid or cluster_events[0].get("device_uid", "")
+                trail = self._correlation.enrich_trail(trail, case_number, resolved_device)
+                row, was_created = self._repository.upsert_trail(
+                    trail.to_trail_fields(case_number, resolved_device)
+                )
+                trail.trail_id = row["trail_id"]
+                self._repository.replace_trail_steps(trail.trail_id, [step.to_fields() for step in trail.steps])
+                self._repository.replace_trail_links(
+                    trail.trail_id, [link.to_fields() for link in trail.artifact_links]
+                )
+                trails_built.append(trail)
+                if was_created:
+                    created += 1
+                else:
+                    updated += 1
+        finally:
+            self._correlation.end_batch()
 
         return {
             "case_number": case_number,

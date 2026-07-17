@@ -11,12 +11,14 @@ from core.timeline.models import SEVERITY_INFO, TimelineEvent
 from database.repositories.browser_app_repository import BrowserAppRepository
 from database.repositories.browser_profile_repository import BrowserProfileRepository
 from database.repositories.timeline_repository import TimelineRepository
+from database.mft_database import resolve_db_path
 
 
 class BrowserEngine:
     """Register parsers, execute them, persist results, and publish timeline events."""
 
     def __init__(self, db_path: Optional[str] = None, registry: Optional[BrowserAppRegistry] = None) -> None:
+        db_path = resolve_db_path(db_path)
         self.db_path = db_path
         self.registry = registry or BrowserAppRegistry()
         self.browser_app_repository = BrowserAppRepository(db_path)

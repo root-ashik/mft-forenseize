@@ -10,7 +10,7 @@ database, and it deduplicates on natural keys so re-running a parser is safe.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.messaging.attachment_manager import AttachmentManager
 from core.messaging.models import Conversation, Message, Participant
@@ -21,6 +21,9 @@ from database.repositories.message_location_repository import MessageLocationRep
 from database.repositories.message_reaction_repository import MessageReactionRepository
 from database.repositories.message_repository import MessageRepository
 from database.repositories.participant_repository import ParticipantRepository
+
+StorageProgressCallback = Callable[[int, int, str], None]
+MESSAGE_INSERT_CHUNK = 400
 
 
 @dataclass
@@ -94,16 +97,55 @@ class ConversationBuilder:
             return existing
         return self.participant_repository.insert(participant.to_fields(conversation_id))
 
-    def store(self, parsed_data: ParsedMessagingData, *, lightweight: bool = False) -> StoredMessagingResult:
+    def store(
+        self,
+        parsed_data: ParsedMessagingData,
+        *,
+        lightweight: bool = False,
+        progress_callback: Optional[StorageProgressCallback] = None,
+    ) -> StoredMessagingResult:
         """Persist every parsed conversation and return stored rows + new-message count."""
         result = StoredMessagingResult()
-        for parsed_conversation in parsed_data.conversations:
-            conversation_result = self._store_conversation(parsed_conversation, lightweight=lightweight)
+        conversations = parsed_data.conversations
+        messages_done = 0
+        total_messages = sum(len(item.messages) for item in conversations)
+
+        for parsed_conversation in conversations:
+            base_done = messages_done
+
+            def _conversation_progress(
+                saved: int,
+                pending: int,
+                detail: str,
+                *,
+                base: int = base_done,
+            ) -> None:
+                if progress_callback is None:
+                    return
+                cumulative = base + saved
+                progress_callback(
+                    cumulative,
+                    max(total_messages, pending),
+                    detail,
+                )
+
+            conversation_result = self._store_conversation(
+                parsed_conversation,
+                lightweight=lightweight,
+                progress_callback=_conversation_progress if progress_callback else None,
+            )
             result.conversations.append(conversation_result)
             result.new_messages += conversation_result.new_message_count
+            messages_done += len(parsed_conversation.messages)
         return result
 
-    def _store_conversation(self, parsed: ParsedConversation, *, lightweight: bool = False) -> StoredConversationResult:
+    def _store_conversation(
+        self,
+        parsed: ParsedConversation,
+        *,
+        lightweight: bool = False,
+        progress_callback: Optional[StorageProgressCallback] = None,
+    ) -> StoredConversationResult:
         conversation_row = self.upsert_conversation(parsed.conversation)
         conversation_id = conversation_row["conversation_id"]
 
@@ -163,31 +205,44 @@ class ConversationBuilder:
             pending_messages.append(message)
 
         if pending_rows:
-            inserted = self.message_repository.insert_many(pending_rows)
-            for row_info, message in zip(inserted, pending_messages):
-                message_id = int(row_info["message_id"])
-                external_id = row_info.get("external_message_id")
-                external_to_message_id[external_id] = message_id
-                message_row = self.message_repository.find_by_id(message_id) or row_info
-                stored_messages.append(message_row)
-                new_message_count += 1
-                if lightweight:
-                    continue
-                self._store_message_extras(
-                    parsed.conversation,
-                    conversation_id,
-                    message_id,
-                    message,
-                    participant_map,
-                )
+            total_pending = len(pending_rows)
+            for start in range(0, total_pending, MESSAGE_INSERT_CHUNK):
+                chunk_rows = pending_rows[start : start + MESSAGE_INSERT_CHUNK]
+                chunk_messages = pending_messages[start : start + MESSAGE_INSERT_CHUNK]
+                inserted = self.message_repository.insert_many(chunk_rows)
+                saved = min(start + len(chunk_rows), total_pending)
+                if progress_callback is not None:
+                    progress_callback(
+                        saved,
+                        total_pending,
+                        f"Saved {saved:,}/{total_pending:,} messages",
+                    )
+                for row_info, message in zip(inserted, chunk_messages):
+                    message_id = int(row_info["message_id"])
+                    external_id = row_info.get("external_message_id")
+                    external_to_message_id[external_id] = message_id
+                    stored_messages.append(row_info)
+                    new_message_count += 1
+                    if lightweight:
+                        continue
+                    self._store_message_extras(
+                        parsed.conversation,
+                        conversation_id,
+                        message_id,
+                        message,
+                        participant_map,
+                    )
 
+        reply_updates: List[Tuple[int, int]] = []
         for message in parsed.messages:
             if not message.reply_to_external_id:
                 continue
             message_id = external_to_message_id.get(message.external_message_id)
             reply_target_id = external_to_message_id.get(message.reply_to_external_id)
             if message_id and reply_target_id:
-                self.message_repository.update(message_id, {"reply_to_message_id": reply_target_id})
+                reply_updates.append((reply_target_id, message_id))
+        if reply_updates:
+            self.message_repository.update_reply_to_ids(reply_updates)
 
         return StoredConversationResult(
             conversation=conversation_row,
