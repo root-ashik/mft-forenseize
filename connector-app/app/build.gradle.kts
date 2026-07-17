@@ -21,6 +21,7 @@ android {
             // adb install works without a separate release keystore.
             signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = false
+            isDebuggable = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

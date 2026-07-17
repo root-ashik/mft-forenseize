@@ -6,12 +6,15 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.os.Build
+import android.os.Environment
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.io.File
 
 class ExportService : Service() {
     private val scope = CoroutineScope(Dispatchers.IO + Job())
@@ -24,21 +27,37 @@ class ExportService : Service() {
         val exportPath = intent?.getStringExtra(EXTRA_EXPORT_PATH) ?: ""
         startForeground(notificationId, buildNotification(getString(R.string.export_running)))
         scope.launch {
+            val exportDir = ExportPaths.resolveExportDir(this@ExportService, exportPath)
+            exportDir.mkdirs()
+            var result: ExportEngine.ExportResult? = null
+            var failure: String? = null
             try {
-                val exportDir = ExportPaths.resolveExportDir(this@ExportService, exportPath)
-                exportDir.mkdirs()
-                val result = ExportEngine(this@ExportService).runExport(exportDir)
+                result = ExportEngine(this@ExportService).runExport(exportDir)
                 updateNotification(
                     getString(R.string.export_complete) + " (${result.filesWritten} files)",
                 )
-            } catch (_: Exception) {
+            } catch (ex: Exception) {
+                failure = ex.message ?: "export failed"
                 updateNotification("Export failed")
+                writeFailureMarker(exportDir, sessionId, failure)
             } finally {
                 stopForeground(STOP_FOREGROUND_DETACH)
                 stopSelf()
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun writeFailureMarker(exportDir: File, sessionId: String, error: String) {
+        val payload = JSONObject()
+            .put("status", "error")
+            .put("error", error)
+            .put("session_id", sessionId)
+        try {
+            File(exportDir, "export_complete.json").writeText(payload.toString(2))
+        } catch (_: Exception) {
+        }
+        ExportPaths.mirrorCompletionMarker(sessionId, payload)
     }
 
     private fun buildNotification(text: String): Notification {

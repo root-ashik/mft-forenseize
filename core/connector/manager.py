@@ -77,7 +77,7 @@ class ConnectorLifecycleManager:
         save_connector_record(self.device_root, record)
         return self._session
 
-    def collect_and_merge(self) -> Dict[str, Any]:
+    def collect_and_merge(self, *, progress_callback: Optional[Callable[[int, str], None]] = None) -> Dict[str, Any]:
         """Run connector acquisition and merge into case evidence."""
         record = load_connector_record(self.device_root)
         if record.install_skipped and not record.connector_installed:
@@ -106,6 +106,7 @@ class ConnectorLifecycleManager:
             device_id=self.device_id,
             log=self.log,
             register_evidence=self.register_evidence,
+            progress_callback=progress_callback,
         )
         collect_result = collector.collect(session)
         verification = verify_connector_export(collect_result)

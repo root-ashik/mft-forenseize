@@ -12,6 +12,7 @@ from core.connector.constants import CONNECTOR_ARTIFACT_TYPES, CONNECTOR_PACKAGE
 from core.connector.lifecycle import is_connector_installed
 from core.connector.models import ConnectorLifecycleRecord, ConnectorSession
 from core.connector.persistence import load_connector_record, save_connector_record
+from core.connector.device_access import list_connector_export_files, pull_connector_file
 from core.connector.session import EXPORT_WAIT_TIMEOUT_SECONDS, pair_session, wait_for_connector_export
 from core.device.adb_content_parser import parse_content_query_rows
 from core.evidence.classifier import EvidenceClassifier
@@ -63,6 +64,7 @@ class ConnectorCollector:
         device_id: str,
         log: Optional[Callable[[str, str], None]] = None,
         register_evidence: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
         pull_timeout: int = 120,
         discovery_timeout: int = 30,
     ) -> None:
@@ -74,6 +76,7 @@ class ConnectorCollector:
         self.device_id = device_id
         self.log = log or (lambda level, msg: None)
         self.register_evidence = register_evidence
+        self.progress_callback = progress_callback
         self.pull_timeout = pull_timeout
         self.discovery_timeout = discovery_timeout
         self.staging_root = evidence_root / "connector_exports"
@@ -89,36 +92,62 @@ class ConnectorCollector:
             save_connector_record(self.device_root, record)
             return {"status": "skipped", "reason": "connector not installed"}
 
-        pair_session(session, self.run_adb)
+        pair_session(session, self.run_adb, log=self.log)
         self.log("INFO", f"Connector session {session.session_id} paired")
 
         export_path = session.export_path
+
+        def _retry_export() -> None:
+            pair_session(session, self.run_adb, log=self.log)
+
         self.log("INFO", f"Waiting for connector export (max {EXPORT_WAIT_TIMEOUT_SECONDS}s)...")
-        export_ready = wait_for_connector_export(self.run_adb, export_path, timeout_seconds=EXPORT_WAIT_TIMEOUT_SECONDS)
+        export_ready = wait_for_connector_export(
+            self.run_adb,
+            export_path,
+            session_id=session.session_id,
+            timeout_seconds=EXPORT_WAIT_TIMEOUT_SECONDS,
+            log=self.log,
+            progress_callback=self.progress_callback,
+            retry_export=_retry_export,
+        )
         if export_ready:
             self.log("INFO", "Connector export complete marker detected")
         else:
             self.log("WARNING", "Connector export marker not detected — pulling any available files")
 
         files: List[str] = []
-        if run_shell_path_exists(self.run_adb, export_path, self.discovery_timeout):
+        discovered_names = list_connector_export_files(self.run_adb, session.session_id, timeout=self.discovery_timeout)
+        if discovered_names:
+            files = discovered_names
+        elif run_shell_path_exists(self.run_adb, export_path, self.discovery_timeout):
             files, _reason = run_shell_find_files(self.run_adb, export_path, self.discovery_timeout)
 
         pulled_files: List[Dict[str, Any]] = []
         artifacts_collected: List[str] = []
 
         if files:
-            for remote_file in files:
-                relative = Path(remote_file).name
-                local_file = self.staging_root / session.session_id / relative
-                if _pull_file(self.run_adb, remote_file, local_file, self.pull_timeout):
-                    entry = self._register_local_file(local_file, remote_file)
-                    if entry:
-                        pulled_files.append(entry)
-                        artifact_type = self._infer_artifact_type(relative)
-                        if artifact_type:
-                            artifacts_collected.append(artifact_type)
-                        self._stage_pulled_connector_file(local_file, relative)
+            for filename in files:
+                local_file = self.staging_root / session.session_id / Path(filename).name
+                pulled = pull_connector_file(
+                    self.run_adb,
+                    session.session_id,
+                    Path(filename).name,
+                    local_file,
+                    timeout=self.pull_timeout,
+                )
+                if not pulled:
+                    remote_file = f"{export_path.rstrip('/')}/{Path(filename).name}"
+                    pulled = _pull_file(self.run_adb, remote_file, local_file, self.pull_timeout)
+                if not pulled or not local_file.exists():
+                    continue
+                relative = local_file.name
+                entry = self._register_local_file(local_file, f"connector://{session.session_id}/{relative}")
+                if entry:
+                    pulled_files.append(entry)
+                    artifact_type = self._infer_artifact_type(relative)
+                    if artifact_type:
+                        artifacts_collected.append(artifact_type)
+                    self._stage_pulled_connector_file(local_file, relative)
         else:
             self.log("INFO", "Connector export empty — attempting ADB fallback collection")
             fallback = _adb_fallback_collect(self.run_adb, self.discovery_timeout)

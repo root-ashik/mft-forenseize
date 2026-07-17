@@ -58,6 +58,7 @@ class ExportEngine(private val context: Context) {
             .put("errors", JSONArray(errors))
             .put("export_path", exportDir.absolutePath)
         File(exportDir, "export_complete.json").writeText(complete.toString(2))
+        ExportPaths.mirrorCompletionMarker(exportDir.name, complete)
         filesWritten += 1
 
         return ExportResult(artifacts, filesWritten, errors)

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
 
 object PermissionHelper {
     /** Permissions that Android can prompt for at runtime (dangerous / special runtime). */
@@ -53,6 +54,7 @@ object PermissionHelper {
 
 object ExportPaths {
     const val EXPORT_ROOT = "mft_export"
+    const val PUBLIC_EXPORT_ROOT = "mft_pro_connector"
 
     fun resolveExportDir(context: Context, exportPath: String?): java.io.File {
         if (!exportPath.isNullOrBlank()) {
@@ -67,5 +69,16 @@ object ExportPaths {
             }
         }
         return java.io.File(context.getExternalFilesDir(null), EXPORT_ROOT)
+    }
+
+    fun mirrorCompletionMarker(sessionId: String, payload: JSONObject) {
+        if (sessionId.isBlank()) return
+        try {
+            val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val publicDir = java.io.File(downloads, "$PUBLIC_EXPORT_ROOT/$sessionId")
+            publicDir.mkdirs()
+            java.io.File(publicDir, "export_complete.json").writeText(payload.toString(2))
+        } catch (_: Exception) {
+        }
     }
 }

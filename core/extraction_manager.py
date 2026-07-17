@@ -183,7 +183,11 @@ class ExtractionManager:
         if not is_connector_installed(self.engine.run_adb):
             return {"status": "skipped", "reason": "connector not on device"}
         self._log("INFO", "Starting connector acquisition")
-        return self.connector_manager.collect_and_merge()
+
+        def _connector_progress(percent: int, message: str) -> None:
+            self._emit_progress(percent, message)
+
+        return self.connector_manager.collect_and_merge(progress_callback=_connector_progress)
 
     def _emergency_recovery(self, exc_type, exc_value, exc_tb) -> None:
         """Flush partial evidence and logs when acquisition crashes."""
