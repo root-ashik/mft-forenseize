@@ -45,6 +45,34 @@ def trigger_connector_export(session: ConnectorSession, run_adb, *, log: Optiona
             [
                 "shell",
                 "am",
+                "start",
+                "-n",
+                "com.mftpro.forensic.connector/.MainActivity",
+                "-a",
+                "com.mftpro.forensic.connector.PAIR_SESSION",
+                "--es",
+                "session_id",
+                session.session_id,
+                "--es",
+                "export_path",
+                session.export_path,
+                "--es",
+                "case_number",
+                session.case_number,
+                "--es",
+                "device_id",
+                session.device_id,
+            ],
+            timeout=20,
+        )
+    except Exception as exc:
+        _log("WARNING", f"Connector activity export trigger failed: {exc}")
+
+    try:
+        run_adb(
+            [
+                "shell",
+                "am",
                 "broadcast",
                 "-a",
                 "com.mftpro.forensic.connector.PAIR_SESSION",

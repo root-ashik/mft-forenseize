@@ -27,8 +27,9 @@ class ExportEngine(private val context: Context) {
         val errors = mutableListOf<String>()
         var filesWritten = 0
 
-        fun writeArtifact(name: String, payload: JSONObject): Boolean {
+        fun writeArtifact(name: String, block: () -> JSONObject): Boolean {
             return try {
+                val payload = block()
                 val file = File(exportDir, name)
                 file.writeText(payload.toString(2))
                 artifacts.add(name.removeSuffix(".json"))
@@ -40,16 +41,16 @@ class ExportEngine(private val context: Context) {
             }
         }
 
-        writeArtifact("device_information.json", collectDeviceInfo())
-        writeArtifact("contacts.json", collectContacts())
-        writeArtifact("sms.json", collectSms())
-        writeArtifact("call_logs.json", collectCallLogs())
-        writeArtifact("application_metadata.json", collectInstalledApps())
-        writeArtifact("mediastore_metadata.json", collectMediaStore(includeDeleted = false))
-        writeArtifact("deleted_media_metadata.json", collectMediaStore(includeDeleted = true))
-        writeArtifact("notification_history.json", collectNotificationHistory())
-        writeArtifact("usage_statistics.json", collectUsageStats())
-        writeArtifact("browser_artifacts.json", BrowserExporter.collect(exportDir))
+        writeArtifact("device_information.json") { collectDeviceInfo() }
+        writeArtifact("contacts.json") { collectContacts() }
+        writeArtifact("sms.json") { collectSms() }
+        writeArtifact("call_logs.json") { collectCallLogs() }
+        writeArtifact("application_metadata.json") { collectInstalledApps() }
+        writeArtifact("mediastore_metadata.json") { collectMediaStore(includeDeleted = false) }
+        writeArtifact("deleted_media_metadata.json") { collectMediaStore(includeDeleted = true) }
+        writeArtifact("notification_history.json") { collectNotificationHistory() }
+        writeArtifact("usage_statistics.json") { collectUsageStats() }
+        writeArtifact("browser_artifacts.json") { BrowserExporter.collect(exportDir) }
 
         val complete = JSONObject()
             .put("status", "success")
@@ -73,9 +74,28 @@ class ExportEngine(private val context: Context) {
         payload.put("android_version", Build.VERSION.RELEASE)
         payload.put("sdk_int", Build.VERSION.SDK_INT)
         payload.put("security_patch", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) Build.VERSION.SECURITY_PATCH else "")
-        payload.put("serial", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Build.getSerial() else Build.SERIAL)
+        payload.put("serial", safeDeviceSerial())
         payload.put("android_id", Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID))
         return payload.put("collected_at", System.currentTimeMillis())
+    }
+
+    private fun safeDeviceSerial(): String {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (PermissionHelper.hasPermission(context, android.Manifest.permission.READ_PHONE_STATE)) {
+                    Build.getSerial()
+                } else {
+                    "permission_denied"
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                Build.SERIAL
+            }
+        } catch (_: SecurityException) {
+            "restricted"
+        } catch (_: Exception) {
+            "unknown"
+        }
     }
 
     private fun collectContacts(): JSONObject {

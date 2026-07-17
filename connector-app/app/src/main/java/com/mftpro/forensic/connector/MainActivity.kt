@@ -51,6 +51,18 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.settingsButton).setOnClickListener { openAppSettings() }
         statusText.text = getString(R.string.status_idle)
         updatePermissionStatus()
+        handleExportIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        handleExportIntent(intent)
+    }
+
+    private fun handleExportIntent(intent: Intent?) {
+        if (intent?.action != SessionReceiver.ACTION_PAIR_SESSION) return
+        statusText.text = getString(R.string.status_exporting)
+        ExportTrigger.startExport(this, intent)
     }
 
     override fun onResume() {
