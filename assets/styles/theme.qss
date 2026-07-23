@@ -1,7 +1,7 @@
 QWidget {
     background-color: #071E36;
     color: #FFFFFF;
-    font-family: "Segoe UI";
+    font-family: "Segoe UI", "Calibri", "Trebuchet MS", sans-serif;
     font-size: 13px;
 }
 
@@ -31,15 +31,17 @@ QFrame#panel {
 QLabel#app-title,
 QLabel#brand-title {
     color: #FFFFFF;
+    font-family: "Segoe UI", "Calibri", sans-serif;
     font-size: 24px;
-    font-weight: 700;
-    letter-spacing: 1px;
+    font-weight: 600;
+    letter-spacing: 0.4px;
 }
 
 QLabel#page-title {
     color: #FFFFFF;
+    font-family: "Segoe UI", "Calibri", sans-serif;
     font-size: 24px;
-    font-weight: 700;
+    font-weight: 600;
 }
 
 QLabel#section-title {

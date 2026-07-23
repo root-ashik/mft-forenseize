@@ -111,7 +111,7 @@ class SettingsView(QWidget):
         mode = QComboBox()
         mode.addItems(["Forensic Dark", "High Contrast"])
         card_layout.addWidget(mode)
-        preview = QLabel(f"{VISIBLE_APP_NAME} forensic dark theme")
+        preview = QLabel(f"{VISIBLE_APP_NAME} — dark workspace theme")
         preview.setObjectName("badge")
         card_layout.addWidget(preview)
         layout.addWidget(card)

@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from database.case_manager import list_cases
-from ui.branding import VISIBLE_APP_MOTTO, VISIBLE_APP_TAGLINE
+from ui.branding import VISIBLE_APP_MOTTO, VISIBLE_APP_TAGLINE, load_brand_logo
 from ui.developer_signature import BrandTitleLabel
 
 
@@ -33,10 +33,15 @@ class WelcomeScreen(QWidget):
         brand = QVBoxLayout()
 
         logo_row = QHBoxLayout()
-        logo_mark = QLabel("4")
+        logo_mark = QLabel()
         logo_mark.setObjectName("logo-mark")
-        logo_mark.setFixedSize(52, 52)
-        logo_mark.setAlignment(Qt.AlignCenter)
+        logo_mark.setFixedSize(64, 64)
+        logo_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo_pixmap = load_brand_logo(size=64)
+        if not logo_pixmap.isNull():
+            logo_mark.setPixmap(logo_pixmap)
+        else:
+            logo_mark.setText("FS")
 
         title_block = QVBoxLayout()
         title = BrandTitleLabel(size_pt=30)
@@ -66,7 +71,7 @@ class WelcomeScreen(QWidget):
 
         action_title = QLabel("Case Workspace")
         action_title.setObjectName("page-title")
-        action_copy = QLabel("Create a new investigation or reopen an existing case file.")
+        action_copy = QLabel("Start a fresh case or pick up where you left off.")
         action_copy.setObjectName("subtitle")
         action_copy.setWordWrap(True)
         action_layout.addWidget(action_title)

@@ -1244,7 +1244,7 @@ class DashboardWindow(QMainWindow):
         header = QHBoxLayout()
         title_block = QVBoxLayout()
         title = BrandTitleLabel(size_pt=28)
-        subtitle = QLabel(f"{VISIBLE_APP_TAGLINE} — Case status, device readiness, and investigation controls.")
+        subtitle = QLabel(f"{VISIBLE_APP_TAGLINE} — case status, device checks, and everyday investigation tools.")
         subtitle.setObjectName("subtitle")
         title_block.addWidget(title)
         title_block.addWidget(subtitle)
