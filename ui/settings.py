@@ -12,8 +12,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ui.branding import VISIBLE_ABOUT_LINES, VISIBLE_APP_NAME, VISIBLE_APP_TAGLINE, apply_brand_title
-from ui.developer_signature import maybe_show_developer_signature
+from ui.branding import VISIBLE_ABOUT_LINES, VISIBLE_APP_NAME, VISIBLE_APP_TAGLINE
+from ui.developer_signature import BrandTitleLabel
 
 
 class SettingsView(QWidget):
@@ -122,25 +122,14 @@ class SettingsView(QWidget):
         tab = QWidget(self)
         layout = QVBoxLayout(tab)
         card, card_layout = self._card("About")
-        about_title = QLabel()
-        apply_brand_title(about_title, size_pt=24)
+        about_title = BrandTitleLabel(size_pt=24)
         card_layout.addWidget(about_title)
         about = QLabel("\n".join(VISIBLE_ABOUT_LINES))
         about.setObjectName("subtitle")
         card_layout.addWidget(about)
-        search_row = QHBoxLayout()
-        self.hidden_search = QLineEdit()
-        self.hidden_search.setPlaceholderText("Search settings…")
-        self.hidden_search.returnPressed.connect(self._on_hidden_search)
-        search_row.addWidget(self.hidden_search)
-        card_layout.addLayout(search_row)
         layout.addWidget(card)
         layout.addStretch()
         return tab
-
-    def _on_hidden_search(self) -> None:
-        maybe_show_developer_signature(self, self.hidden_search.text())
-        self.hidden_search.clear()
 
     def _select_adb_path(self):
         path, _selected_filter = QFileDialog.getOpenFileName(self, "Select ADB Executable")

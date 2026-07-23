@@ -42,13 +42,13 @@ def iter_mbox_messages(
     fast_bulk: bool = True,
 ) -> Iterator[MailMessageRecord]:
     total_hint = estimated_total or estimate_mbox_message_count(path)
-    for index, data in iter_mbox_message_bytes(path):
+    for index, data in iter_mbox_message_bytes(path, should_cancel=should_cancel):
         if should_cancel and should_cancel():
             break
-        if progress and (index == 0 or (index + 1) % 50 == 0):
-            percent = 5 + int(80 * (index + 1) / max(total_hint, index + 1))
+        if progress and (index == 0 or (index + 1) % 10 == 0):
+            percent = 5 + int(75 * (index + 1) / max(total_hint, index + 1))
             progress(
-                min(85, percent),
+                min(80, percent),
                 f"Parsing MBOX message {index + 1:,}"
                 + (f" / ~{total_hint:,}" if total_hint > 1 else ""),
             )

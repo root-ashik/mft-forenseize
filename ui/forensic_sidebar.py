@@ -16,7 +16,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ui.branding import VISIBLE_APP_TAGLINE, apply_brand_title
+from ui.branding import VISIBLE_APP_TAGLINE
+from ui.developer_signature import BrandTitleLabel
 
 EXPANDED_WIDTH = 228
 COLLAPSED_WIDTH = 58
@@ -201,8 +202,7 @@ class ForensicSidebar(QFrame):
         root.setSpacing(6)
 
         header = QHBoxLayout()
-        self.title_label = QLabel()
-        apply_brand_title(self.title_label, size_pt=22)
+        self.title_label = BrandTitleLabel(size_pt=22)
         self.subtitle_label = QLabel(VISIBLE_APP_TAGLINE)
         self.subtitle_label.setObjectName("subtitle")
         title_block = QVBoxLayout()

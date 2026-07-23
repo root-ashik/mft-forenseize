@@ -81,8 +81,9 @@ class MailStore:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")
         return conn
 
     @staticmethod
@@ -99,6 +100,9 @@ class MailStore:
             for statement in (
                 "ALTER TABLE messages ADD COLUMN flagged INTEGER DEFAULT 0",
                 "ALTER TABLE messages ADD COLUMN priority INTEGER DEFAULT 0",
+                "ALTER TABLE messages ADD COLUMN import_key TEXT",
+                "ALTER TABLE mailboxes ADD COLUMN import_key TEXT",
+                "ALTER TABLE mailboxes ADD COLUMN display_name TEXT",
             ):
                 try:
                     conn.execute(statement)
@@ -108,33 +112,53 @@ class MailStore:
         finally:
             conn.close()
 
-    def upsert_mailbox(self, name: str, folder: str, source_path: str = "") -> int:
-        conn = self._connect()
+    def upsert_mailbox(
+        self,
+        name: str,
+        folder: str,
+        source_path: str = "",
+        *,
+        import_key: Optional[str] = None,
+        display_name: Optional[str] = None,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> int:
+        key = import_key or name
+        label = display_name or name
+        own_conn = conn is None
+        if own_conn:
+            conn = self._connect()
         try:
             conn.execute(
                 """
-                INSERT INTO mailboxes (case_number, name, folder, source_path)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(case_number, name, folder) DO UPDATE SET source_path=excluded.source_path
+                INSERT INTO mailboxes (case_number, name, folder, source_path, import_key, display_name)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(case_number, name, folder) DO UPDATE SET
+                    source_path=excluded.source_path,
+                    import_key=excluded.import_key,
+                    display_name=excluded.display_name
                 """,
-                (self.case_number, name, folder, source_path),
+                (self.case_number, key, folder, source_path, key, label),
             )
-            conn.commit()
+            if own_conn:
+                conn.commit()
             row = conn.execute(
                 "SELECT mailbox_id FROM mailboxes WHERE case_number=? AND name=? AND folder=?",
-                (self.case_number, name, folder),
+                (self.case_number, key, folder),
             ).fetchone()
             return int(row[0])
         finally:
-            conn.close()
+            if own_conn:
+                conn.close()
 
     def insert_message(
         self,
         record: MailMessageRecord,
         mailbox_id: Optional[int] = None,
         *,
+        import_key: Optional[str] = None,
         conn: Optional[sqlite3.Connection] = None,
-    ) -> int:
+    ) -> tuple[int, bool]:
+        resolved_import_key = import_key or (record.metadata or {}).get("import_key") or record.mailbox
         own_conn = conn is None
         if own_conn:
             conn = self._connect()
@@ -147,8 +171,8 @@ class MailStore:
                     message_id_header, in_reply_to, references_header, thread_key,
                     body_plain, body_html, headers_raw, source_path, source_format,
                     has_attachments, read_flag, size_bytes, sha256, md5, evidence_id, metadata_json,
-                    flagged, priority
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    flagged, priority, import_key
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     self.case_number,
@@ -179,11 +203,13 @@ class MailStore:
                     json.dumps(record.metadata or {}),
                     1 if (record.metadata or {}).get("flagged") else 0,
                     int((record.metadata or {}).get("priority") or 0),
+                    resolved_import_key,
                 ),
             )
             if own_conn:
                 conn.commit()
-            if cursor.lastrowid:
+            inserted = bool(cursor.lastrowid)
+            if inserted:
                 message_id = int(cursor.lastrowid)
             else:
                 row = conn.execute(
@@ -191,30 +217,31 @@ class MailStore:
                     (self.case_number, record.message_key),
                 ).fetchone()
                 message_id = int(row[0])
-            for attachment in record.attachments:
-                conn.execute(
-                    """
-                    INSERT INTO mail_attachments (
-                        message_id, filename, mime_type, size_bytes, sha256, md5,
-                        local_path, evidence_id, content_id, is_inline
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?)
-                    """,
-                    (
-                        message_id,
-                        attachment.filename,
-                        attachment.mime_type,
-                        attachment.size,
-                        attachment.sha256,
-                        attachment.md5,
-                        attachment.local_path,
-                        attachment.evidence_id,
-                        attachment.content_id,
-                        1 if attachment.is_inline else 0,
-                    ),
-                )
+            if inserted:
+                for attachment in record.attachments:
+                    conn.execute(
+                        """
+                        INSERT INTO mail_attachments (
+                            message_id, filename, mime_type, size_bytes, sha256, md5,
+                            local_path, evidence_id, content_id, is_inline
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            message_id,
+                            attachment.filename,
+                            attachment.mime_type,
+                            attachment.size,
+                            attachment.sha256,
+                            attachment.md5,
+                            attachment.local_path,
+                            attachment.evidence_id,
+                            attachment.content_id,
+                            1 if attachment.is_inline else 0,
+                        ),
+                    )
             if own_conn:
                 conn.commit()
-            return message_id
+            return message_id, inserted
         finally:
             if own_conn:
                 conn.close()
@@ -237,25 +264,125 @@ class MailStore:
         finally:
             conn.close()
 
-    def count_messages(self) -> int:
-        conn = self._connect()
-        try:
-            return int(conn.execute("SELECT COUNT(*) FROM messages WHERE case_number=?", (self.case_number,)).fetchone()[0])
-        finally:
-            conn.close()
-
-    def count_by_folder(self) -> Dict[str, int]:
+    def list_import_sources(self) -> List[Dict[str, Any]]:
         conn = self._connect()
         try:
             rows = conn.execute(
                 """
-                SELECT folder, COUNT(*) AS message_count
+                SELECT
+                    COALESCE(NULLIF(import_key, ''), 'legacy') AS import_key,
+                    COUNT(*) AS message_count,
+                    MAX(source_path) AS source_path
                 FROM messages
                 WHERE case_number = ?
+                GROUP BY COALESCE(NULLIF(import_key, ''), 'legacy')
+                ORDER BY MAX(message_id) DESC
+                """,
+                (self.case_number,),
+            ).fetchall()
+            results: List[Dict[str, Any]] = []
+            for row in rows:
+                item = dict(row)
+                import_key = str(item.get("import_key") or "legacy")
+                display: Optional[str] = None
+                sample = conn.execute(
+                    """
+                    SELECT message_key, source_path FROM messages
+                    WHERE case_number=? AND COALESCE(NULLIF(import_key, ''), 'legacy')=?
+                    ORDER BY message_id ASC
+                    LIMIT 1
+                    """,
+                    (self.case_number, import_key),
+                ).fetchone()
+                if sample:
+                    message_key = str(sample[0] or "")
+                    parts = message_key.split(":")
+                    if len(parts) >= 2 and parts[0] == "mbox":
+                        display = parts[1]
+                    else:
+                        raw_path = str(sample[1] or "")
+                        if raw_path:
+                            display = Path(raw_path).name
+                if not display:
+                    source_path = item.get("source_path")
+                    if source_path:
+                        display = Path(str(source_path)).name
+                item["display_name"] = display or import_key or "Imported Mail"
+                results.append(item)
+            return results
+        finally:
+            conn.close()
+
+    def count_messages(self, *, import_key: Optional[str] = None) -> int:
+        conn = self._connect()
+        try:
+            if not import_key or import_key in {"All", "all"}:
+                return int(conn.execute("SELECT COUNT(*) FROM messages WHERE case_number=?", (self.case_number,)).fetchone()[0])
+            if import_key == "legacy":
+                return int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM messages WHERE case_number=? AND (import_key IS NULL OR import_key='' OR import_key='legacy')",
+                        (self.case_number,),
+                    ).fetchone()[0]
+                )
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE case_number=? AND import_key=?",
+                    (self.case_number, import_key),
+                ).fetchone()[0]
+            )
+        finally:
+            conn.close()
+
+    def count_empty_headers(self) -> int:
+        conn = self._connect()
+        try:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE case_number=? AND (headers_raw IS NULL OR headers_raw='')",
+                    (self.case_number,),
+                ).fetchone()[0]
+            )
+        finally:
+            conn.close()
+
+    def list_message_keys_and_folders(self) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT message_id, message_key, folder
+                FROM messages
+                WHERE case_number = ?
+                ORDER BY message_id
+                """,
+                (self.case_number,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    def count_by_folder(self, *, import_key: Optional[str] = None) -> Dict[str, int]:
+        conn = self._connect()
+        try:
+            clauses = ["case_number = ?"]
+            params: List[Any] = [self.case_number]
+            if import_key and import_key not in {"All", "all"}:
+                if import_key == "legacy":
+                    clauses.append("(import_key IS NULL OR import_key = '' OR import_key = 'legacy')")
+                else:
+                    clauses.append("import_key = ?")
+                    params.append(import_key)
+            where = " AND ".join(clauses)
+            rows = conn.execute(
+                f"""
+                SELECT folder, COUNT(*) AS message_count
+                FROM messages
+                WHERE {where}
                 GROUP BY folder
                 ORDER BY folder
                 """,
-                (self.case_number,),
+                params,
             ).fetchall()
             return {str(row["folder"] or "Inbox"): int(row["message_count"]) for row in rows}
         finally:
@@ -276,12 +403,19 @@ class MailStore:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         priority: Optional[int] = None,
+        import_key: Optional[str] = None,
         limit: int = 200,
         offset: int = 0,
     ) -> Tuple[List[Dict[str, Any]], int]:
         clauses = ["m.case_number = ?"]
         params: List[Any] = [self.case_number]
         join_attachments = False
+        if import_key and import_key not in {"All", "all"}:
+            if import_key == "legacy":
+                clauses.append("(m.import_key IS NULL OR m.import_key = '' OR m.import_key = 'legacy')")
+            else:
+                clauses.append("m.import_key = ?")
+                params.append(import_key)
         if folder and folder.lower() not in {"all", "search results", "conversations"}:
             clauses.append("m.folder = ?")
             params.append(folder)
@@ -356,11 +490,18 @@ class MailStore:
         self,
         *,
         folder: Optional[str] = None,
+        import_key: Optional[str] = None,
         limit: int = 100,
         offset: int = 0,
     ) -> Tuple[List[Dict[str, Any]], int]:
         clauses = ["case_number = ?", "thread_key IS NOT NULL", "thread_key != ''"]
         params: List[Any] = [self.case_number]
+        if import_key and import_key not in {"All", "all"}:
+            if import_key == "legacy":
+                clauses.append("(import_key IS NULL OR import_key = '' OR import_key = 'legacy')")
+            else:
+                clauses.append("import_key = ?")
+                params.append(import_key)
         if folder and folder.lower() not in {"all", "conversations", "search results"}:
             clauses.append("folder = ?")
             params.append(folder)

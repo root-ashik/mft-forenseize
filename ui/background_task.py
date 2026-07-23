@@ -22,9 +22,32 @@ from ui.qt_helpers import connect_queued
 STALL_HINT_SECONDS = 45
 STALL_PROMPT_SECONDS = 180
 THREAD_JOIN_MS = 3000
-CANCEL_FORCE_CLOSE_MS = THREAD_JOIN_MS + 500
+CANCEL_FORCE_CLOSE_MS = 1500
 
 T = TypeVar("T", bound=QThread)
+
+
+def _safe_request_interruption(thread: QThread) -> None:
+    try:
+        if thread.isRunning():
+            thread.requestInterruption()
+    except RuntimeError:
+        pass
+
+
+def _safe_wait_for_thread(thread: QThread, timeout_ms: int) -> None:
+    try:
+        if thread.isRunning():
+            thread.wait(timeout_ms)
+    except RuntimeError:
+        pass
+
+
+def _safe_delete_thread(thread: QThread) -> None:
+    try:
+        thread.deleteLater()
+    except RuntimeError:
+        pass
 
 
 class CancellableProgressDialog(QDialog):
@@ -37,6 +60,8 @@ class CancellableProgressDialog(QDialog):
         self.setWindowTitle(title)
         self.setWindowModality(Qt.WindowModality.ApplicationModal)
         self.setMinimumWidth(480)
+        flags = self.windowFlags()
+        self.setWindowFlags(flags & ~Qt.WindowType.WindowCloseButtonHint)
         self._cancel_requested = False
 
         layout = QVBoxLayout(self)
@@ -99,20 +124,20 @@ class CancellableProgressDialog(QDialog):
         base = self._last_detail or "Working in the background."
         if stalled >= STALL_HINT_SECONDS:
             if self._last_percent >= 75:
-                self._detail_label.setText(
-                    f"{base}\nStill saving — large chat databases can take several minutes "
-                    f"({elapsed}s elapsed)"
-                )
-            else:
                 detail = self._last_detail or ""
-                if "mbox" in detail.lower() or "indexed" in detail.lower():
+                if "mbox" in detail.lower() or "indexed" in detail.lower() or "mail" in detail.lower():
                     self._detail_label.setText(
                         f"{base}\nLarge mail archives can take several minutes ({elapsed}s elapsed)"
                     )
                 else:
                     self._detail_label.setText(
-                        f"{base}\nElapsed: {elapsed}s — no update for {stalled}s (click Cancel to stop)"
+                        f"{base}\nStill saving — large databases can take several minutes "
+                        f"({elapsed}s elapsed)"
                     )
+            else:
+                self._detail_label.setText(
+                    f"{base}\nElapsed: {elapsed}s — no update for {stalled}s (click Cancel to stop)"
+                )
         elif self._last_percent > 0:
             self._detail_label.setText(f"{base}\nElapsed: {elapsed}s")
 
@@ -124,19 +149,10 @@ class CancellableProgressDialog(QDialog):
         return base
 
     def closeEvent(self, event) -> None:  # noqa: ANN001
-        if self._last_percent < 100 and not self._cancel_requested:
-            answer = QMessageBox.question(
-                self,
-                self.windowTitle(),
-                "Background work is still running.\n\nCancel the task and close this dialog?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                event.ignore()
-                return
-            self._request_cancel()
-        event.accept()
+        if self._cancel_requested or self._last_percent >= 100:
+            event.accept()
+            return
+        event.ignore()
 
 
 def run_cancellable_background_task(
@@ -190,7 +206,7 @@ def run_cancellable_background_task(
         )
         if answer == QMessageBox.StandardButton.No:
             dialog._request_cancel()
-            thread.requestInterruption()
+            _safe_request_interruption(thread)
 
     stall_timer = QTimer(dialog)
     stall_timer.setInterval(5000)
@@ -200,7 +216,9 @@ def run_cancellable_background_task(
 
     cancel_timer = QTimer(dialog)
     cancel_timer.setInterval(250)
-    cancel_timer.timeout.connect(lambda: thread.requestInterruption() if dialog.cancel_requested else None)
+    cancel_timer.timeout.connect(
+        lambda: _safe_request_interruption(thread) if dialog.cancel_requested and not finished["value"] else None
+    )
     cancel_timer.start()
     timers.append(cancel_timer)
 
@@ -215,12 +233,11 @@ def run_cancellable_background_task(
         if cancel_force_timer is not None:
             cancel_force_timer.stop()
         cancelled = dialog.cancel_requested
-        if thread.isRunning():
-            thread.requestInterruption()
-            thread.wait(THREAD_JOIN_MS)
+        _safe_request_interruption(thread)
+        _safe_wait_for_thread(thread, THREAD_JOIN_MS)
         if dialog.isVisible():
             dialog.close()
-        thread.deleteLater()
+        _safe_delete_thread(thread)
 
         if cancelled:
             on_complete(False, message or "Task cancelled.", True)
@@ -244,14 +261,18 @@ def run_cancellable_background_task(
             cancel_force_timer.start(CANCEL_FORCE_CLOSE_MS)
 
     def _on_cancel_confirmed() -> None:
-        thread.requestInterruption()
+        if finished["value"]:
+            return
+        _safe_request_interruption(thread)
         _schedule_force_cancel_finish()
 
     connect_queued(dialog.cancel_confirmed, _on_cancel_confirmed)
 
     def _on_progress(percent: int, status: str, detail: str = "") -> None:
+        if finished["value"]:
+            return
         if dialog.cancel_requested:
-            thread.requestInterruption()
+            _safe_request_interruption(thread)
             return
         dialog.update_progress(percent, status, detail)
 

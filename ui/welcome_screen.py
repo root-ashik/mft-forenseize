@@ -11,7 +11,8 @@ from PySide6.QtWidgets import (
 )
 
 from database.case_manager import list_cases
-from ui.branding import VISIBLE_APP_MOTTO, VISIBLE_APP_TAGLINE, apply_brand_title
+from ui.branding import VISIBLE_APP_MOTTO, VISIBLE_APP_TAGLINE
+from ui.developer_signature import BrandTitleLabel
 
 
 class WelcomeScreen(QWidget):
@@ -38,8 +39,7 @@ class WelcomeScreen(QWidget):
         logo_mark.setAlignment(Qt.AlignCenter)
 
         title_block = QVBoxLayout()
-        title = QLabel()
-        apply_brand_title(title, size_pt=30)
+        title = BrandTitleLabel(size_pt=30)
         subtitle = QLabel(VISIBLE_APP_TAGLINE)
         subtitle.setObjectName("subtitle")
         motto = QLabel(VISIBLE_APP_MOTTO)

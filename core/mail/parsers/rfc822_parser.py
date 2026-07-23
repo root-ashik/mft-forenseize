@@ -35,6 +35,20 @@ def _hash_bytes(data: bytes) -> Tuple[str, str]:
     return hashlib.sha256(data).hexdigest(), hashlib.md5(data).hexdigest()
 
 
+def _strip_mbox_envelope(data: bytes) -> bytes:
+    first_line = data.split(b"\n", 1)[0]
+    if data.startswith(b"From ") and b"@xxx" in first_line:
+        return data.split(b"\n", 1)[1]
+    return data
+
+
+def _split_headers_raw(data: bytes) -> str:
+    for separator in (b"\r\n\r\n", b"\n\n"):
+        if separator in data:
+            return data.split(separator, 1)[0].decode("utf-8", errors="replace")
+    return data.decode("utf-8", errors="replace")
+
+
 def _decode_header(value: Optional[str]) -> str:
     if not value:
         return ""
@@ -169,6 +183,7 @@ def parse_rfc822_bytes(
     message_index: int = 0,
     fast_bulk: bool = False,
 ) -> MailMessageRecord:
+    data = _strip_mbox_envelope(data)
     msg = email.message_from_bytes(data, policy=policy.default)
     sha256, md5 = _hash_bytes(data)
     message_id = _decode_header(msg.get("Message-ID")) or f"generated-{sha256[:16]}"
@@ -183,21 +198,29 @@ def parse_rfc822_bytes(
     except Exception:
         date_utc = _decode_header(msg.get("Date"))
     plain, html = _extract_bodies(msg)
-    attachments = _extract_attachments(
-        msg,
-        staging_dir / "attachments",
-        message_key,
-        write_files=not fast_bulk,
-    )
-    headers_raw = data.split(b"\r\n\r\n", 1)[0].decode("utf-8", errors="replace") if b"\r\n\r\n" in data else ""
-    folder_name = folder
-    if folder_name == "Inbox":
-        folder_name = resolve_folder(
-            Path(source_path),
-            headers_raw=headers_raw,
-            subject=_decode_header(msg.get("Subject")),
-            sender=_decode_header(msg.get("From")),
+    if fast_bulk:
+        header_sample = data[:16384].lower()
+        has_attachments = (
+            msg.get_content_maintype() == "multipart"
+            and (b"content-disposition: attachment" in header_sample or b"filename=" in header_sample)
         )
+        attachments: List[MailAttachmentRecord] = []
+    else:
+        attachments = _extract_attachments(
+            msg,
+            staging_dir / "attachments",
+            message_key,
+            write_files=True,
+        )
+        has_attachments = bool(attachments)
+    headers_raw = _split_headers_raw(data)
+    folder_name = folder
+    folder_name = resolve_folder(
+        Path(source_path),
+        headers_raw=headers_raw,
+        subject=_decode_header(msg.get("Subject")),
+        sender=_decode_header(msg.get("From")),
+    ) if folder_name == "Inbox" else folder_name
 
     exported_path = Path(source_path)
     if not fast_bulk:
@@ -211,7 +234,7 @@ def parse_rfc822_bytes(
     if fast_bulk and source_format == "mbox":
         metadata["mbox_index"] = message_index
         metadata["mbox_path"] = source_path
-        metadata["attachments_deferred"] = bool(attachments)
+        metadata["attachments_deferred"] = bool(has_attachments)
 
     return MailMessageRecord(
         message_key=message_key,
@@ -233,7 +256,7 @@ def parse_rfc822_bytes(
         source_raw="" if fast_bulk else data.decode("utf-8", errors="replace"),
         source_path=str(exported_path),
         source_format=source_format,
-        has_attachments=bool(attachments),
+        has_attachments=has_attachments if fast_bulk else bool(attachments),
         read_flag=False,
         size_bytes=len(data),
         sha256=sha256,

@@ -14,6 +14,10 @@ from core.mail.mail_store import MailStore
 from core.mail.models import MailImportResult, MailMessageRecord
 from core.mail.path_utils import sanitize_filename
 from core.mail.source_profiles import detect_source_profile
+from core.mail.folder_inference import resolve_folder
+from core.mail.mbox_extractor import iter_mbox_message_bytes
+from core.mail.parsers.mbox_parser import estimate_mbox_message_count
+from core.mail.parsers.rfc822_parser import _split_headers_raw, _strip_mbox_envelope
 from core.mail.threading import get_conversation_messages, list_conversations
 from core.mail.timeline_bridge import publish_mail_timeline
 
@@ -60,6 +64,7 @@ class MailInvestigationEngine:
         staging = self.import_root / f"{stamp}_{sanitize_filename(source.stem)}"
         staging.mkdir(parents=True, exist_ok=True)
         fast_mbox = fmt in _MBOX_FORMATS and source.is_file()
+        estimated_total = estimate_mbox_message_count(source) if fast_mbox else 0
 
         if source.is_file() and source.suffix.lower() not in _SKIP_COPY_SUFFIXES:
             dest = staging / source.name
@@ -77,8 +82,10 @@ class MailInvestigationEngine:
             warnings.append("Fast MBOX import enabled — attachments extract on first open.")
 
         mailbox_name = source.name
+        import_key = f"{stamp}_{sanitize_filename(source.stem)}"
         folder_ids: Dict[str, int] = {}
         indexed = 0
+        skipped_duplicates = 0
         attachments_count = 0
         evidence_count = 0
         timeline_count = 0
@@ -88,7 +95,11 @@ class MailInvestigationEngine:
         small_import_records: List[MailMessageRecord] = []
 
         if fast_mbox and source.is_file():
-            evidence_count += self._register_mbox_archive(source)
+            if progress:
+                progress(1, f"Registering MBOX archive ({source.name})…")
+            evidence_count += self._register_mbox_archive(source, progress=progress, should_cancel=should_cancel)
+            if should_cancel and should_cancel():
+                raise MailImportCancelled("Mail import cancelled.")
 
         conn = self.store._connect()
         try:
@@ -105,7 +116,18 @@ class MailInvestigationEngine:
 
                 folder = record.folder or "Inbox"
                 if folder not in folder_ids:
-                    folder_ids[folder] = self.store.upsert_mailbox(mailbox_name, folder, str(source))
+                    folder_ids[folder] = self.store.upsert_mailbox(
+                        import_key,
+                        folder,
+                        str(source),
+                        import_key=import_key,
+                        display_name=mailbox_name,
+                        conn=conn,
+                    )
+                record.metadata["import_key"] = import_key
+                record.metadata["display_name"] = mailbox_name
+                record.mailbox = import_key
+                record.message_key = f"{import_key}:{record.message_key}"
 
                 if not fast_mbox:
                     evidence_count += self._register_message_evidence(record)
@@ -116,25 +138,25 @@ class MailInvestigationEngine:
                 elif record.attachments:
                     attachments_count += len(record.attachments)
 
-                self.store.insert_message(record, mailbox_id=folder_ids[folder], conn=conn)
+                _, inserted = self.store.insert_message(
+                    record, mailbox_id=folder_ids[folder], import_key=import_key, conn=conn
+                )
+                if not inserted:
+                    skipped_duplicates += 1
+                    continue
                 indexed += 1
 
                 if fast_mbox:
                     timeline_chunk.append(record)
-                    if len(timeline_chunk) >= _TIMELINE_CHUNK_SIZE:
-                        timeline_count += publish_mail_timeline(
-                            timeline_chunk,
-                            case_number=self.case_number,
-                            device_uid=self.device_uid,
-                            include_attachments=False,
-                        )
-                        timeline_chunk.clear()
                 else:
                     small_import_records.append(record)
 
-                if progress and (indexed == 1 or indexed % 50 == 0):
+                if progress and (indexed == 1 or indexed % 10 == 0):
                     progress(
-                        min(94, 85 + int(9 * indexed / max(indexed + 100, 1))),
+                        min(
+                            94,
+                            80 + int(14 * indexed / max(estimated_total or indexed + 50, 1)),
+                        ),
                         f"Indexed {indexed:,} message(s)…",
                     )
 
@@ -146,9 +168,16 @@ class MailInvestigationEngine:
             conn.close()
 
         if cancelled:
-            warnings.append(f"Import cancelled after indexing {indexed:,} message(s).")
-            if indexed == 0:
-                raise MailImportCancelled("Mail import cancelled.")
+            raise MailImportCancelled(
+                f"Import cancelled after indexing {indexed:,} message(s)."
+                if indexed
+                else "Mail import cancelled."
+            )
+
+        if skipped_duplicates and not indexed:
+            warnings.append(
+                f"This MBOX was already imported ({skipped_duplicates:,} duplicate message(s) skipped)."
+            )
 
         if indexed == 0:
             return MailImportResult(
@@ -162,13 +191,17 @@ class MailInvestigationEngine:
 
         if timeline_chunk:
             if progress:
-                progress(96, "Publishing timeline events…")
-            timeline_count += publish_mail_timeline(
-                timeline_chunk,
-                case_number=self.case_number,
-                device_uid=self.device_uid,
-                include_attachments=False,
-            )
+                progress(96, f"Publishing timeline for {len(timeline_chunk):,} message(s)…")
+            for offset in range(0, len(timeline_chunk), _TIMELINE_CHUNK_SIZE):
+                if should_cancel and should_cancel():
+                    raise MailImportCancelled("Mail import cancelled.")
+                chunk = timeline_chunk[offset : offset + _TIMELINE_CHUNK_SIZE]
+                timeline_count += publish_mail_timeline(
+                    chunk,
+                    case_number=self.case_number,
+                    device_uid=self.device_uid,
+                    include_attachments=False,
+                )
             timeline_chunk.clear()
         elif not fast_mbox and small_import_records:
             if progress:
@@ -189,11 +222,37 @@ class MailInvestigationEngine:
             warnings=warnings,
             source_profile=profile.label if profile else None,
             timeline_events=timeline_count,
+            import_key=import_key if indexed else None,
         )
 
-    def _register_mbox_archive(self, source: Path) -> int:
+    def _register_mbox_archive(
+        self,
+        source: Path,
+        *,
+        progress: Optional[Callable[[int, str], None]] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
+    ) -> int:
         if not source.is_file():
             return 0
+        stat = source.stat()
+        size = stat.st_size
+        sha256: Optional[str] = None
+        md5: Optional[str] = None
+        integrity_status: Optional[str] = None
+        if size > 32 * 1024 * 1024:
+            sha256 = ""
+            md5 = ""
+            integrity_status = "hash_deferred"
+            if progress:
+                progress(
+                    2,
+                    f"Registered {source.name} ({size / (1024 * 1024):.0f} MB) — indexing messages…",
+                )
+        else:
+            if progress:
+                progress(2, f"Hashing MBOX archive ({source.name})…")
+            if should_cancel and should_cancel():
+                return 0
         row = self.evidence_manager.register_file(
             self.case_number,
             self.device_uid,
@@ -202,6 +261,10 @@ class MailInvestigationEngine:
             collector_name="mail_import",
             artifact_type="email_archive",
             mime_type="application/mbox",
+            size=size,
+            sha256=sha256,
+            md5=md5,
+            integrity_status=integrity_status,
         )
         return 1
 
@@ -316,6 +379,15 @@ class MailInvestigationEngine:
         rows, total = self.store.search_messages(**kwargs)
         return {"rows": rows, "total": total}
 
+    def list_import_sources(self) -> List[Dict[str, object]]:
+        return self.store.list_import_sources()
+
+    def folder_counts(self, *, import_key: Optional[str] = None) -> Dict[str, int]:
+        return self.store.count_by_folder(import_key=import_key)
+
+    def message_count(self, *, import_key: Optional[str] = None) -> int:
+        return self.store.count_messages(import_key=import_key)
+
     def list_conversations(self, **kwargs) -> Dict[str, object]:
         rows, total = list_conversations(self.store, **kwargs)
         return {"rows": rows, "total": total}
@@ -329,8 +401,79 @@ class MailInvestigationEngine:
     def list_mailboxes(self) -> List[Dict[str, object]]:
         return self.store.list_mailboxes()
 
-    def folder_counts(self) -> Dict[str, int]:
-        return self.store.count_by_folder()
+    def export_source(
+        self,
+        import_key: str,
+        destination: Path,
+        *,
+        format: str = "mbox",
+    ) -> Path:
+        from core.mail.export import export_import_source
 
-    def message_count(self) -> int:
-        return self.store.count_messages()
+        return export_import_source(self, import_key, destination, format=format)
+
+    def export_message(self, message_id: int, destination: Path) -> Path:
+        from core.mail.export import export_message_eml
+
+        return export_message_eml(self, message_id, destination)
+
+    def refolder_indexed_messages(
+        self,
+        *,
+        mbox_path: Optional[Path] = None,
+        progress: Optional[Callable[[int, str], None]] = None,
+    ) -> Dict[str, int]:
+        """Re-assign folders (and headers) from Gmail labels for an existing MBOX import."""
+        path = Path(mbox_path) if mbox_path else self._find_latest_mbox()
+        if path is None or not path.is_file():
+            return {}
+
+        rows = self.store.list_message_keys_and_folders()
+        index_to_message_ids: Dict[int, List[int]] = {}
+        for row in rows:
+            message_key = str(row["message_key"])
+            parts = message_key.split(":")
+            if len(parts) < 4 or parts[0] != "mbox":
+                continue
+            try:
+                mbox_index = int(parts[2])
+            except ValueError:
+                continue
+            index_to_message_ids.setdefault(mbox_index, []).append(int(row["message_id"]))
+
+        if not index_to_message_ids:
+            return {}
+
+        updated = 0
+        folder_counts: Dict[str, int] = {}
+        total = max(len(rows), 1)
+
+        conn = self.store._connect()
+        try:
+            for mbox_index, data in iter_mbox_message_bytes(path):
+                message_ids = index_to_message_ids.get(mbox_index)
+                if not message_ids:
+                    continue
+                payload = _strip_mbox_envelope(data)
+                headers_raw = _split_headers_raw(payload)
+                folder = resolve_folder(path, headers_raw=headers_raw)
+                for message_id in message_ids:
+                    conn.execute(
+                        "UPDATE messages SET folder = ?, headers_raw = ? WHERE message_id = ?",
+                        (folder, headers_raw, message_id),
+                    )
+                    folder_counts[folder] = folder_counts.get(folder, 0) + 1
+                    updated += 1
+                if progress and (updated == 1 or updated % 250 == 0):
+                    progress(min(99, int(100 * updated / total)), f"Re-filing message {updated:,}/{len(rows):,}…")
+            conn.commit()
+        finally:
+            conn.close()
+        return folder_counts
+
+    def _find_latest_mbox(self) -> Optional[Path]:
+        candidates = sorted(self.import_root.glob("**/*.mbox"), key=lambda item: item.stat().st_mtime, reverse=True)
+        return candidates[0] if candidates else None
+
+    def headers_need_repair(self) -> bool:
+        return self.store.count_empty_headers() > max(10, self.message_count() // 2)

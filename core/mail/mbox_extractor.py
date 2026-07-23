@@ -5,18 +5,26 @@ from __future__ import annotations
 import email
 from email import policy
 from pathlib import Path
-from typing import Iterator, List, Optional, Tuple
+from typing import Callable, Iterator, List, Optional, Tuple
 
 from core.mail.models import MailAttachmentRecord
 from core.mail.path_utils import sanitize_filename
 
 
-def iter_mbox_message_bytes(path: Path) -> Iterator[Tuple[int, bytes]]:
+def iter_mbox_message_bytes(
+    path: Path,
+    *,
+    should_cancel: Optional[Callable[[], bool]] = None,
+) -> Iterator[Tuple[int, bytes]]:
     """Stream raw RFC822 bytes from an MBOX file (faster than ``mailbox.mbox``)."""
     index = 0
     current: List[bytes] = []
+    line_count = 0
     with path.open("rb") as handle:
         for line in handle:
+            line_count += 1
+            if should_cancel and line_count % 4096 == 0 and should_cancel():
+                return
             if line.startswith(b"From ") and current:
                 yield index, b"".join(current)
                 index += 1

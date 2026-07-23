@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
+    QMessageBox,
     QPushButton,
     QSplitter,
     QTabWidget,
@@ -35,21 +37,37 @@ from core.mail.preview import build_message_reading_html, sanitize_html_body
 class MailViewer(QWidget):
     """Professional mail evidence viewer with folders, threads, and forensic headers."""
 
+    import_more_requested = Signal()
     PAGE_SIZE = 150
     STANDARD_FOLDERS = ("Inbox", "Sent", "Drafts", "Trash", "Spam", "Archive")
 
-    def __init__(self, case_number: str, *, device_uid: str = "mail_import", parent=None) -> None:
+    def __init__(
+        self,
+        case_number: str,
+        *,
+        device_uid: str = "mail_import",
+        import_key: Optional[str] = None,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self.case_number = case_number
         self.device_uid = device_uid
         self.engine = MailInvestigationEngine(case_number, device_uid=device_uid)
+        self._current_import_key: Optional[str] = import_key
+        self._selected_message_id: Optional[int] = None
         self._rows: List[Dict] = []
         self._total = 0
         self._offset = 0
         self._current_folder = "All"
         self._conversation_mode = False
         self._build_ui()
+        self._maybe_repair_folders()
         self.refresh_all()
+
+    def _maybe_repair_folders(self) -> None:
+        if not self.engine.headers_need_repair():
+            return
+        self.engine.refolder_indexed_messages()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -67,6 +85,11 @@ class MailViewer(QWidget):
         search_btn.clicked.connect(self._run_search)
         refresh_btn = QPushButton("Refresh")
         refresh_btn.clicked.connect(self.refresh_all)
+        export_btn = QPushButton("Export")
+        export_btn.setObjectName("action-btn")
+        export_btn.clicked.connect(self._export_menu)
+        import_more_btn = QPushButton("Import More")
+        import_more_btn.clicked.connect(self._request_import_more)
         self.count_label = QLabel("")
         self.count_label.setObjectName("muted")
         toolbar.addWidget(self.search_input, stretch=1)
@@ -74,6 +97,8 @@ class MailViewer(QWidget):
         toolbar.addWidget(self.unread_filter)
         toolbar.addWidget(search_btn)
         toolbar.addWidget(refresh_btn)
+        toolbar.addWidget(export_btn)
+        toolbar.addWidget(import_more_btn)
         toolbar.addWidget(self.count_label)
         root.addLayout(toolbar)
 
@@ -165,53 +190,92 @@ class MailViewer(QWidget):
 
     def _populate_folders(self) -> None:
         self.mailbox_tree.clear()
-        counts = self.engine.folder_counts()
         total = self.engine.message_count()
+        scope_key = self._current_import_key
+        counts = self.engine.folder_counts(import_key=scope_key)
+        scope_total = self.engine.message_count(import_key=scope_key) if scope_key else total
 
         all_item = QTreeWidgetItem([f"All Mail ({total:,})"])
         all_item.setData(0, Qt.ItemDataRole.UserRole, "All")
         self.mailbox_tree.addTopLevelItem(all_item)
 
+        sources_root = QTreeWidgetItem(["Imported Sources"])
+        sources_root.setData(0, Qt.ItemDataRole.UserRole, None)
+        sources = self.engine.list_import_sources()
+        for source in sources:
+            key = str(source.get("import_key") or "legacy")
+            label = str(source.get("display_name") or key)
+            count = int(source.get("message_count") or 0)
+            source_item = QTreeWidgetItem([f"{label} ({count:,})"])
+            source_item.setData(0, Qt.ItemDataRole.UserRole, "source")
+            source_item.setData(0, Qt.ItemDataRole.UserRole + 1, key)
+            source_counts = self.engine.folder_counts(import_key=key)
+            for folder in self.STANDARD_FOLDERS:
+                folder_count = source_counts.get(folder, 0)
+                if folder_count <= 0:
+                    continue
+                child = QTreeWidgetItem([f"{folder} ({folder_count:,})"])
+                child.setData(0, Qt.ItemDataRole.UserRole, folder)
+                child.setData(0, Qt.ItemDataRole.UserRole + 1, key)
+                source_item.addChild(child)
+            sources_root.addChild(source_item)
+            if scope_key and key == scope_key:
+                source_item.setSelected(True)
+                self.mailbox_tree.setCurrentItem(source_item)
+        self.mailbox_tree.addTopLevelItem(sources_root)
+        sources_root.setExpanded(True)
+
+        if scope_key:
+            title = next((s.get("display_name") for s in sources if s.get("import_key") == scope_key), scope_key)
+            scoped = QTreeWidgetItem([f"Current: {title} ({scope_total:,})"])
+            scoped.setData(0, Qt.ItemDataRole.UserRole, "All")
+            scoped.setData(0, Qt.ItemDataRole.UserRole + 1, scope_key)
+            self.mailbox_tree.insertTopLevelItem(1, scoped)
+
         folders_root = QTreeWidgetItem(["Standard Folders"])
         folders_root.setData(0, Qt.ItemDataRole.UserRole, None)
         for folder in self.STANDARD_FOLDERS:
             count = counts.get(folder, 0)
+            if scope_key and count <= 0:
+                continue
             item = QTreeWidgetItem([f"{folder} ({count:,})"])
             item.setData(0, Qt.ItemDataRole.UserRole, folder)
+            if scope_key:
+                item.setData(0, Qt.ItemDataRole.UserRole + 1, scope_key)
             folders_root.addChild(item)
         self.mailbox_tree.addTopLevelItem(folders_root)
         folders_root.setExpanded(True)
 
-        conv_result = self.engine.list_conversations(limit=1, offset=0)
+        conv_result = self.engine.list_conversations(import_key=scope_key, limit=1, offset=0)
         conv_count = int(conv_result.get("total") or 0)
         conv_item = QTreeWidgetItem([f"Conversations ({conv_count:,})"])
         conv_item.setData(0, Qt.ItemDataRole.UserRole, "Conversations")
+        if scope_key:
+            conv_item.setData(0, Qt.ItemDataRole.UserRole + 1, scope_key)
         self.mailbox_tree.addTopLevelItem(conv_item)
 
         search_item = QTreeWidgetItem(["Search Results"])
         search_item.setData(0, Qt.ItemDataRole.UserRole, "Search Results")
         self.mailbox_tree.addTopLevelItem(search_item)
 
-        custom = [name for name in sorted(counts) if name not in self.STANDARD_FOLDERS]
-        if custom:
-            custom_root = QTreeWidgetItem(["Custom Folders"])
-            custom_root.setData(0, Qt.ItemDataRole.UserRole, None)
-            for folder in custom:
-                item = QTreeWidgetItem([f"{folder} ({counts.get(folder, 0):,})"])
-                item.setData(0, Qt.ItemDataRole.UserRole, folder)
-                custom_root.addChild(item)
-            self.mailbox_tree.addTopLevelItem(custom_root)
-            custom_root.setExpanded(True)
-
-        for mailbox in self.engine.list_mailboxes():
-            label = f"{mailbox.get('folder', 'Inbox')} — {mailbox.get('name', 'Mailbox')} ({mailbox.get('message_count', 0)})"
-            self.mailbox_tree.addTopLevelItem(QTreeWidgetItem([label]))
-
     def _on_folder_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
-        folder = item.data(0, Qt.ItemDataRole.UserRole)
-        if folder is None:
+        kind = item.data(0, Qt.ItemDataRole.UserRole)
+        if kind is None:
             return
-        self._current_folder = str(folder)
+        import_key = item.data(0, Qt.ItemDataRole.UserRole + 1)
+        if kind == "source":
+            self._current_import_key = str(import_key) if import_key else None
+            self._current_folder = "All"
+        elif kind == "All":
+            self._current_folder = "All"
+            if import_key:
+                self._current_import_key = str(import_key)
+            else:
+                self._current_import_key = None
+        else:
+            self._current_folder = str(kind)
+            if import_key:
+                self._current_import_key = str(import_key)
         self._conversation_mode = self._current_folder == "Conversations"
         self._offset = 0
         self._run_search()
@@ -247,6 +311,7 @@ class MailViewer(QWidget):
         if self._conversation_mode:
             result = self.engine.list_conversations(
                 folder=folder,
+                import_key=self._current_import_key,
                 limit=self.PAGE_SIZE,
                 offset=self._offset,
             )
@@ -273,6 +338,7 @@ class MailViewer(QWidget):
         else:
             result = self.engine.search(
                 folder=folder if self._current_folder != "All" else "All",
+                import_key=self._current_import_key,
                 query=search_params.get("query"),
                 sender=search_params.get("sender"),
                 recipient=search_params.get("recipient"),
@@ -314,7 +380,7 @@ class MailViewer(QWidget):
         pages = max(1, (self._total + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
         mode = "conversations" if self._conversation_mode else "messages"
         self.page_label.setText(f"Page {page} of {pages} — {self._total:,} {mode}")
-        self.count_label.setText(f"{self.engine.message_count():,} indexed")
+        self.count_label.setText(f"{self.engine.message_count(import_key=self._current_import_key):,} in view")
         self.prev_btn.setEnabled(self._offset > 0)
         self.next_btn.setEnabled(self._offset + self.PAGE_SIZE < self._total)
 
@@ -397,6 +463,7 @@ class MailViewer(QWidget):
                 payload = self.engine.get_message(int(thread_messages[-1]["message_id"]))
         elif message_id is not None:
             payload = self.engine.get_message(int(message_id))
+            self._selected_message_id = int(message_id)
         if not payload:
             return
 
@@ -475,3 +542,51 @@ class MailViewer(QWidget):
             subprocess.run(["open", str(file_path)], check=False)
         else:
             subprocess.run(["xdg-open", str(file_path)], check=False)
+
+    def _request_import_more(self) -> None:
+        self.import_more_requested.emit()
+
+    def _export_menu(self) -> None:
+        menu = QMenu(self)
+        menu.addAction("Export Selected Message (.eml)", self._export_selected_message)
+        menu.addAction("Export Current Source (.mbox)", lambda: self._export_current_source("mbox"))
+        menu.addAction("Export Current Source (.csv)", lambda: self._export_current_source("csv"))
+        menu.addAction("Export Current Source (EML ZIP)", lambda: self._export_current_source("eml_zip"))
+        button = self.sender()
+        if isinstance(button, QPushButton):
+            menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
+        else:
+            menu.exec(self.mapToGlobal(self.rect().center()))
+
+    def _export_selected_message(self) -> None:
+        if self._selected_message_id is None:
+            QMessageBox.information(self, "Export", "Select a message first.")
+            return
+        from PySide6.QtWidgets import QFileDialog
+
+        dest, _ = QFileDialog.getSaveFileName(self, "Export Message", "message.eml", "Email (*.eml)")
+        if not dest:
+            return
+        try:
+            self.engine.export_message(self._selected_message_id, Path(dest))
+            QMessageBox.information(self, "Export", f"Message exported to:\n{dest}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", str(exc))
+
+    def _export_current_source(self, fmt: str) -> None:
+        import_key = self._current_import_key or "legacy"
+        from PySide6.QtWidgets import QFileDialog
+
+        if fmt == "mbox":
+            dest, _ = QFileDialog.getSaveFileName(self, "Export Mail Source", "export.mbox", "MBOX (*.mbox)")
+        elif fmt == "csv":
+            dest, _ = QFileDialog.getSaveFileName(self, "Export Mail Source", "export.csv", "CSV (*.csv)")
+        else:
+            dest, _ = QFileDialog.getSaveFileName(self, "Export Mail Source", "export_eml.zip", "ZIP (*.zip)")
+        if not dest:
+            return
+        try:
+            self.engine.export_source(import_key, Path(dest), format=fmt)
+            QMessageBox.information(self, "Export", f"Export complete:\n{dest}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", str(exc))

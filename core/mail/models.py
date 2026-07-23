@@ -59,3 +59,4 @@ class MailImportResult:
     warnings: List[str] = field(default_factory=list)
     source_profile: Optional[str] = None
     timeline_events: int = 0
+    import_key: Optional[str] = None

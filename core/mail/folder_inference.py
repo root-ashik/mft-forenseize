@@ -27,15 +27,41 @@ def infer_folder_from_path(path: Path, default: str = "Inbox") -> str:
 
 
 def infer_folder_from_headers(*, sender: str = "", subject: str = "", headers_raw: str = "") -> Optional[str]:
-    blob = f"{headers_raw}\n{subject}".lower()
-    if "x-folder: sent" in blob or "x-ms-exchange-organization-authas: internal" in blob and "sentitems" in blob:
+    blob = headers_raw or ""
+    for line in blob.splitlines():
+        if line.lower().startswith("x-gmail-labels:"):
+            folder = infer_folder_from_gmail_labels(line.split(":", 1)[1])
+            if folder:
+                return folder
+    lowered = f"{blob}\n{subject}".lower()
+    if "x-folder: sent" in lowered or "x-ms-exchange-organization-authas: internal" in lowered and "sentitems" in lowered:
         return "Sent"
-    if "x-folder: drafts" in blob or "x-uniform-type-identifier: com.apple.mail-draft" in blob:
+    if "x-folder: drafts" in lowered or "x-uniform-type-identifier: com.apple.mail-draft" in lowered:
         return "Drafts"
-    if "x-folder: trash" in blob or "deleted items" in blob:
+    if "x-folder: trash" in lowered or "deleted items" in lowered:
         return "Trash"
-    if "x-folder: junk" in blob or "x-spam-flag: yes" in blob:
+    if "x-folder: junk" in lowered or "x-spam-flag: yes" in lowered:
         return "Spam"
+    return None
+
+
+def infer_folder_from_gmail_labels(labels_value: str) -> Optional[str]:
+    """Map Gmail Takeout ``X-Gmail-Labels`` to a standard mailbox folder."""
+    labels = [part.strip().lower() for part in labels_value.split(",") if part.strip()]
+    if not labels:
+        return None
+    if any(label in {"trash", "bin"} for label in labels):
+        return "Trash"
+    if any("spam" in label for label in labels):
+        return "Spam"
+    if any(label in {"sent", "sent mail"} for label in labels):
+        return "Sent"
+    if any("draft" in label for label in labels):
+        return "Drafts"
+    if any(label in {"archive", "archived", "all mail"} for label in labels):
+        return "Archive"
+    if any(label == "inbox" for label in labels):
+        return "Inbox"
     return None
 
 

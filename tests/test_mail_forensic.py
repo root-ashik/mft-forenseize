@@ -13,7 +13,6 @@ from core.mail.source_profiles import detect_source_profile, supported_import_la
 from core.mail.parsers.rfc822_parser import parse_eml_file, parse_rfc822_bytes
 from core.mail.path_utils import sanitize_filename
 from core.mail.preview import build_message_reading_html, sanitize_html_body
-from ui.developer_signature import query_triggers_developer_signature
 
 
 class MailPreviewTests(unittest.TestCase):
@@ -101,6 +100,21 @@ class MailForensicTests(unittest.TestCase):
             self.assertEqual(result.messages_indexed, 1)
             self.assertEqual(engine.message_count(), 1)
 
+    def test_gmail_labels_map_to_sent_and_spam(self) -> None:
+        from core.mail.folder_inference import infer_folder_from_gmail_labels
+
+        self.assertEqual(infer_folder_from_gmail_labels("Sent"), "Sent")
+        self.assertEqual(infer_folder_from_gmail_labels("Spam"), "Spam")
+        self.assertEqual(infer_folder_from_gmail_labels("Inbox,Category social,Unread"), "Inbox")
+        self.assertEqual(infer_folder_from_gmail_labels("Bin"), "Trash")
+
+    def test_split_headers_handles_lf_only(self) -> None:
+        from core.mail.parsers.rfc822_parser import _split_headers_raw
+
+        raw = b"From: a@test.com\nSubject: Hi\n\nBody"
+        headers = _split_headers_raw(raw)
+        self.assertIn("Subject: Hi", headers)
+
     def test_fast_mbox_skips_eml_export(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -184,11 +198,33 @@ class MailForensicTests(unittest.TestCase):
             self.assertEqual(result.messages_indexed, 2)
 
 
-class DeveloperSignatureTests(unittest.TestCase):
-    def test_trigger_phrases(self) -> None:
-        self.assertTrue(query_triggers_developer_signature("developer"))
-        self.assertTrue(query_triggers_developer_signature("Who created you"))
-        self.assertFalse(query_triggers_developer_signature("theme"))
+class MailImportDialogTests(unittest.TestCase):
+    def test_file_filter_includes_mbox(self) -> None:
+        from ui.mail_import_dialog import MAIL_FILE_FILTER, mail_name_filters
+
+        filters = mail_name_filters()
+        self.assertTrue(filters[0].startswith("MBOX Archives"))
+        self.assertIn("*.mbox", filters[0])
+        self.assertIn("*.mbox", filters[1])
+        self.assertIn("*.mbox", MAIL_FILE_FILTER)
+
+
+class DeveloperEasterEggTests(unittest.TestCase):
+    def test_seven_clicks_trigger_dialog(self) -> None:
+        from unittest.mock import patch
+
+        from PySide6.QtWidgets import QApplication, QWidget
+
+        from ui.developer_signature import _CLICKS_REQUIRED, _EasterEggClickTracker
+
+        app = QApplication.instance() or QApplication([])
+        _EasterEggClickTracker._reset()
+        host = QWidget()
+
+        with patch("ui.developer_signature.DeveloperInformationDialog") as dialog_cls:
+            for _ in range(_CLICKS_REQUIRED):
+                _EasterEggClickTracker.register(host)
+            dialog_cls.assert_called_once()
 
 
 if __name__ == "__main__":
